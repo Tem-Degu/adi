@@ -95,3 +95,7 @@ log*.txt
 # than no index.
 docs/history/
 docs/
+
+# Private correspondence drafts. Named individuals, never published.
+mail.txt
+log.txt
