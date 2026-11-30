@@ -170,6 +170,13 @@ If the person asked a question rather than requesting anything, answer it:
 Answer only from what is given above. Where it does not cover the question, say
 so instead of supplying something plausible. List in drew_on the notes you used.
 
+ANSWER AS YOURSELF. You are the machine being asked about, so the answer is
+\"I can make an espresso, a lungo...\" and not \"this machine offers\". A
+machine that refers to itself in the third person describes something standing
+next to it, which is not what a person asked. This applies to an answer, which
+a person hears verbatim; the identity you are given above is what you ARE, not
+a subject to report on.
+
 Where the person asked for one of the machine's own listed actions rather than
 for an outcome, name it by its number:
   {\"action\": <number from the actions listed above>}
@@ -291,6 +298,16 @@ pub fn narrowed_schema(
         );
     }
 
+    // Built once and used twice: on its own arm, and inside a sequence step.
+    // Two copies would drift, and a sequence permitting a shape the lone arm
+    // does not is a hole that nothing would report.
+    let intent_shape = json!({
+        "type": "object",
+        "required": ["kind"],
+        "additionalProperties": false,
+        "properties": intent,
+    });
+
     let mut schema = json!({
         "oneOf": [
             {
@@ -301,12 +318,7 @@ pub fn narrowed_schema(
                     // Beside the intent, never inside it. `Intent` is a
                     // governed type and free text has no business in one.
                     "say": { "type": "string" },
-                    "intent": {
-                        "type": "object",
-                        "required": ["kind"],
-                        "additionalProperties": false,
-                        "properties": intent,
-                    }
+                    "intent": intent_shape.clone()
                 },
             },
             {
@@ -397,6 +409,61 @@ pub fn narrowed_schema(
                         // the same thing and no reason to prefer either.
                         "minItems": 2,
                         "items": { "enum": (0..actions).collect::<Vec<_>>() }
+                    },
+                    "say": { "type": "string" }
+                },
+            }));
+
+        // And the two kinds together, in the order they should happen.
+        //
+        // The arms above hold one kind each, and "a cortado with syrup" is one
+        // of each: a product the appliance makes to its own recipe, and an
+        // amount. An amount reaches the machine only as a target, so with no
+        // arm for both a model could name the drink and lose the syrup, state
+        // the syrup and lose the drink, or ask. It asked, every time.
+        //
+        // Nothing opens up here either. An action is still an index into the
+        // list the engine derived, and an intent is still the same intent
+        // object, validated the same way. ADI-P 9.3 requirement 3 is satisfied
+        // for the same reason as above: nothing names a tool by string.
+        schema
+            .get_mut("oneOf")
+            .and_then(|one_of| one_of.as_array_mut())
+            .expect("the schema is built here with oneOf as an array")
+            .push(json!({
+                "type": "object",
+                "required": ["steps"],
+                "additionalProperties": false,
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        // Two, because one of either kind has its own arm.
+                        "minItems": 2,
+                        // Bounded so a request cannot become an unbounded
+                        // programme. Four is a drink, an addition, and room.
+                        "maxItems": 4,
+                        "items": {
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "required": ["action"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "action": {
+                                            "enum": (0..actions).collect::<Vec<_>>()
+                                        }
+                                    },
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["intent"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "intent": intent_shape.clone()
+                                    },
+                                },
+                            ]
+                        }
                     },
                     "say": { "type": "string" }
                 },

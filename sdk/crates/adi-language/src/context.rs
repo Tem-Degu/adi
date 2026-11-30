@@ -108,6 +108,8 @@ pub struct ModelContext {
     /// for warmer to be warmer than. A model given only past cycles has to
     /// refuse such a request on a machine that has run none.
     pub measured: Vec<ReadingLine>,
+    /// What each control is set to now. See [`SettingLine`].
+    pub settings: Vec<SettingLine>,
     /// Recent cycles, most recent first.
     pub remembered: Vec<RememberedSummary>,
     /// Recent decisions, most recent first.
@@ -273,6 +275,47 @@ pub struct ReadingLine {
     pub unit: String,
 }
 
+/// One mechanism, as it is set right now.
+///
+/// The counterpart to [`ReadingLine`]. A reading is what the appliance senses;
+/// this is what it has been set to, and the two answer different questions.
+///
+/// A model was told everything a machine reads and nothing it is set to, which
+/// left a whole class of request unanswerable. "Make it less strong" is not a
+/// statement about an outcome that can be measured - on a machine with no
+/// scale inside the grinder, nobody knows what a drink's dose weighed - it is
+/// an instruction to move a control from wherever it is. A model that cannot
+/// see where a control is cannot move it, and will either guess a position or
+/// decline a request the machine can perfectly well serve.
+///
+/// It matters most where an appliance makes something as one fixed product.
+/// Such a tool declares no parameters, so nothing about the request names a
+/// quantity, and the only way to make the next one different is the setting
+/// that was in force when it ran.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingLine {
+    /// The tool this control belongs to. Carried because a parameter name is
+    /// unique only within its tool: a machine may declare `level` on both its
+    /// strength and its temperature, and a bare name would name neither.
+    pub tool: String,
+    pub parameter: String,
+    pub value: f64,
+    pub unit: String,
+    /// What moving it changes, where the skill declares a response for it.
+    /// This is how a request about an outcome reaches the control that serves
+    /// it without anything having to guess from the names.
+    pub moves: Option<String>,
+    /// The range it may be set to, and the smallest step it accepts.
+    ///
+    /// Both, because they are what make an honest answer possible. A control
+    /// with three positions cannot be moved "slightly", and a machine that
+    /// says so is more useful than one that silently goes to the next notch
+    /// and reports having done as it was asked.
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VariableInfo {
     pub name: String,
@@ -280,6 +323,42 @@ pub struct VariableInfo {
     /// declare.
     pub unit: Option<String>,
     pub meaning: Option<String>,
+
+    /// How far THIS machine can move it, as "7.5 to 10.5, a 3-position
+    /// setting worth 1.5 a step". `None` where it can move it not at all.
+    ///
+    /// A domain profile models a CLASS of machine, so its variable list is the
+    /// union of what any such machine might have. On one machine most of it is
+    /// unreachable, and a model handed the list undifferentiated chooses from a
+    /// menu where most of the items do not exist. Measured on a coffee machine:
+    /// twenty-five offered, six movable.
+    ///
+    /// The travel matters as much as the fact, because a name says nothing
+    /// about it. `dose_mass` reads like a quantity of coffee and on that
+    /// machine is a three-position switch covering three grams end to end.
+    /// Asked for a stronger drink, a model proposed nine grams; the engine
+    /// clamped it to the switch and the explanation read the engine's own step
+    /// arithmetic back to the person as though they had asked for it. Nothing
+    /// had told the model the dial has three clicks.
+    ///
+    /// Which is the general shape: a machine looks least reliable exactly where
+    /// its reach is smallest, because that is where people push hardest. Nobody
+    /// asks for 290 ml of milk; everybody says "stronger".
+    pub reach: Option<String>,
+
+    /// Whether this machine measures it, which is a SEPARATE question from
+    /// whether it can move it, and the two answers do not track each other.
+    ///
+    /// A coffee machine can set a strength switch and cannot weigh its own
+    /// coffee: `dose_mass` is movable and unmeasurable, and the figure the
+    /// machine holds for it is an estimate from the switch position. A brew
+    /// flag is measurable and unmovable. A cup's mass is both.
+    ///
+    /// Collapsing this into one label got it wrong half the time. Marking
+    /// everything unmovable as "readable" told a model it could answer a
+    /// question about an extraction yield that no sensor on the machine
+    /// produces - a false promise in place of the clutter it replaced.
+    pub measured: bool,
 }
 
 /// The last `n` exchanges, keeping their order.
@@ -323,11 +402,21 @@ impl ModelContext {
                 })
                 .collect(),
             materials: knowledge.material_ids().into_iter().map(str::to_string).collect(),
+            // Filled by whoever holds a session, for the same reason the
+            // readings are: what a machine is set to is session state, and
+            // this constructor builds a context from the knowledge alone.
+            settings: Vec::new(),
             variables: variables
                 .iter()
                 .map(|v| {
                     let declared = knowledge.variable(v);
                     VariableInfo {
+                        // Filled in by whoever holds a planner and a
+                        // declaration. This path builds a context from the
+                        // knowledge alone and can know neither, so it says
+                        // nothing rather than guessing.
+                        reach: None,
+                        measured: false,
                         name: v.0.clone(),
                         unit: declared.map(|d| d.unit.as_str().to_string()),
                         meaning: declared.map(|d| d.description.trim().to_string()),

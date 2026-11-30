@@ -202,6 +202,44 @@ pub enum Ended {
 }
 
 /// One period of engine control over one appliance. ADI-P 9.1.
+/// What an operation is being carried out to, between starting it and the
+/// appliance reporting it finished.
+///
+/// Two fields and no cycle, because a cycle is a thing that happened and this
+/// is a thing being attempted.
+struct Pending {
+    /// What the drink gets filed under, where anything names it: a style for a
+    /// recipe, a tool for a one-touch product. ABSENT is a real answer - a
+    /// correction that named no style has no label, and inventing one puts the
+    /// engine's own vocabulary in front of a person.
+    label: Option<String>,
+    /// The outcomes aimed at, mapped to the quantity aimed at. These become
+    /// the remembered settings, which is what a later relative request reads.
+    settings: std::collections::BTreeMap<adi_protocol::ids::VariableId, Quantity>,
+}
+
+/// One control, and where it is set.
+///
+/// Returned by [`Session::controls`] rather than built in the language layer,
+/// because the facts are the session's: what the appliance reported, what the
+/// engine sent, and what the declaration and skill say about the parameter.
+/// The language layer decides how to word it.
+#[derive(Debug, Clone)]
+pub struct Control {
+    /// Both, because a parameter name is unique only within its tool.
+    pub tool: String,
+    pub parameter: String,
+    pub value: Quantity,
+    /// What moving it changes, where the skill declares a response for it.
+    pub moves: Option<String>,
+    pub min: f64,
+    pub max: f64,
+    /// The smallest step it accepts, where one is declared. Absent means
+    /// continuous, and a control with a coarse step cannot honour a request
+    /// for a small change - which is worth saying rather than rounding.
+    pub step: Option<f64>,
+}
+
 pub struct Session<'a> {
     declaration: &'a Declaration,
     skill: Option<&'a Skill>,
@@ -211,12 +249,16 @@ pub struct Session<'a> {
     selector: Box<dyn ActionSelector>,
 
     guard: Guard<'a>,
+
+    /// Held between starting an operation and recording it. See `produced`.
+    pending: Option<Pending>,
     safety: SafetyState,
 
     memory: RecentCycles,
     history: Vec<DecisionRecord>,
 
-    /// What each mechanism is believed to be set to, keyed by parameter name.
+    /// What each mechanism is believed to be set to, keyed by tool and
+    /// parameter. See `Session::setting_key` for why both.
     ///
     /// Two writers, in whatever order they happen, and the later one stands.
     /// The engine writes what it sent, which is provisional: the appliance
@@ -332,6 +374,8 @@ impl<'a> Session<'a> {
         transport: Box<dyn Transport>,
     ) -> Self {
         Self {
+            // Nothing is being made yet.
+            pending: None,
             declaration,
             skill,
             domain,
@@ -482,6 +526,78 @@ impl<'a> Session<'a> {
     /// limit tested against one instant and recorded against another is a
     /// defect in safety code, and a caller replaying a sequence must get the
     /// same answers.
+    /// Remember what the machine just made, and decide nothing.
+    ///
+    /// The difference from [`Session::observe`] is the whole point of this
+    /// existing. `observe` derives, diagnoses, remembers AND plans a
+    /// correction: it is the closed loop, for a caller that wants the engine
+    /// to improve the next cycle on its own. This remembers and stops.
+    ///
+    /// WHY BOTH. Until this existed, nothing on the ordinary ordering path
+    /// remembered anything: a `Cycle` was built in exactly one place in the
+    /// whole workspace, by a demonstration command. So a machine could make
+    /// twenty drinks and still answer "make it less strong" with "that is
+    /// relative to a cycle that is not remembered", because no drink it had
+    /// ever made was one.
+    ///
+    /// The fix is not to call `observe` there. A machine that quietly corrects
+    /// the next drink because it diagnosed the last one is a machine that
+    /// changes what you asked for without being asked, and that behaviour
+    /// belongs to a caller that has chosen it rather than to every order.
+    /// Remembering is unconditionally right; correcting is a decision.
+    ///
+    /// `label` is what the drink gets filed under, and it is NOT required to
+    /// resolve as a declared style. A style is the label where a recipe was
+    /// named. Where the machine carried out a named action instead - a
+    /// one-touch product whose figures the appliance chooses, declaring no
+    /// parameters at all - the action's own identifier is the honest label,
+    /// and the alternative of inventing a recipe for it would declare figures
+    /// the engine cannot aim at. Nothing resolves this string: it is carried
+    /// in the record and shown to a model, and a later relative request reads
+    /// the remembered SETTINGS, not the label.
+    pub fn produced(&mut self, now_ms: u64) -> Result<bool, SessionError> {
+        self.advance_to(now_ms);
+
+        // Nothing held means nothing was started, or it was already recorded.
+        // Not an error: a question, a refusal and a clarification all reach
+        // the end of a turn having produced nothing, and a session that
+        // recorded a cycle for those would be remembering drinks that were
+        // never made.
+        let Some(pending) = self.pending.take() else {
+            return Ok(false);
+        };
+
+        let mut cycle = Cycle {
+            cycle_id: format!("p{}", self.memory.len() + 1),
+            subject_id: None,
+            operator_id: None,
+            settings: pending.settings,
+            // What the appliance is reporting as this finishes. Point values,
+            // not a series: the engine receives samples throughout an
+            // operation and keeps the latest of each, so this is where the
+            // machine ended up and not how it got there.
+            //
+            // A profile that derives outcomes from a curve therefore has
+            // nothing to work from here, and `traces` below is empty for the
+            // same reason. Filling it is what the correction loop needs, and
+            // it is deliberately not what this does.
+            measured: self.measured.clone(),
+            traces: Vec::new(),
+            events: Vec::new(),
+            feedback: Default::default(),
+        };
+        let label = pending.label;
+
+        // The profile turns raw series into outcomes, and runs here for the
+        // same reason it runs in `observe`: a cycle's measured values are the
+        // profile's business, not the caller's. With no traces attached it
+        // returns having done nothing, which is correct and is the case today.
+        self.domain.derive(&mut cycle);
+
+        self.remember(&cycle, label.as_deref());
+        Ok(true)
+    }
+
     pub fn observe(
         &mut self,
         mut cycle: Cycle,
@@ -503,7 +619,7 @@ impl<'a> Session<'a> {
         // Remembered before any correction is planned, because what the
         // machine just produced is true whether or not it was good, and a
         // relative request that arrives next needs it either way.
-        self.remember(&cycle, style);
+        self.remember(&cycle, Some(style));
 
         // No variable named means no actuation will help: either nothing is
         // wrong, or the fault is one a person has to fix. Either way the
@@ -626,6 +742,91 @@ impl<'a> Session<'a> {
             (action.tool.clone(), action.name.to_string())
         };
 
+        // WHAT A NAMED ACTION PRODUCED, so that it can be remembered too.
+        //
+        // A named action declares no parameters, so nothing here was aimed at
+        // and there are no targets to hold. What CAN be held is what the
+        // machine's own controls were set to while it ran, mapped to the
+        // outcomes they move - and that is the only basis a later "make the
+        // next one weaker" has, because a one-touch product chooses its own
+        // figures and reports none of them.
+        //
+        // Filed under the TOOL, not a style. A style is a recipe, and giving
+        // this one would declare figures the engine cannot aim at. The label
+        // is carried in the record and shown to a model; nothing resolves it.
+        {
+            let effects: Vec<_> = self
+                .declaration
+                .tools
+                .iter()
+                .find(|t| t.id == tool)
+                .map(|t| t.effects.clone())
+                .unwrap_or_default();
+
+            // WHAT THE MACHINE WAS SET TO, and not what the cup read.
+            //
+            // The difference matters and reading it the other way was a bug.
+            // A one-touch product reports no figures, so the readings at the
+            // end are whatever happens to be on the scale - and on a host
+            // build that is nothing at all, because such a product runs with
+            // no closed loop and the simulation adds no mass. A reading of
+            // zero was therefore recorded as "this drink produced 0 g", and a
+            // later "make it weaker" resolved to 1.2 x 0, planned a brew
+            // toward nothing, clamped to the smallest the machine will do, and
+            // dribbled 15 millilitres into the cup while explaining that no
+            // coffee had been asked for.
+            //
+            // A remembered setting answers "the same as last time", and for a
+            // product that chose its own figures the only truthful answer is
+            // the dials: the strength and the temperature the machine was
+            // holding while it ran. Those the engine does know - the appliance
+            // reports their positions and the skill says what each one is
+            // worth.
+            //
+            // So an outcome nothing sets is simply absent, and a later request
+            // phrased against it says so rather than being sized from a zero.
+            // `effects` is still what decides whether anything was produced at
+            // all, below.
+            let mut settings = std::collections::BTreeMap::new();
+            if let Some(skill) = self.skill {
+                for response in &skill.responses {
+                    if response.anchor.is_none() {
+                        continue;
+                    }
+                    if let Some(value) = self.estimated(&response.variable) {
+                        settings.insert(response.variable.clone(), value);
+                    }
+                }
+            }
+
+            // ONLY WHERE SOMETHING WAS PRODUCED, and `effects` is what says
+            // so - NOT whether any setting could be recorded.
+            //
+            // The two came apart when the settings above stopped being read
+            // from the tool's own effects: a dial's position can be estimated
+            // whatever ran, so clearing a cup would have carried a full set of
+            // settings and been remembered as a drink. Which is the fault this
+            // gate was added to stop, arriving by a different route one change
+            // later.
+            //
+            // A tool that declares no effects moves no outcome, so there is no
+            // cycle: clearing a cup, running a rinse, going to standby. The
+            // declaration already says which those are and nothing here needs
+            // to know their names.
+            //
+            // Recording them was worse than untidy. An empty cycle becomes the
+            // most recent one, so the next request phrased against "last" was
+            // resolved against a cup being cleared and failed with "yield_mass
+            // was not set on the cycle it is relative to" - having been given a
+            // perfectly good drink to work from one turn earlier.
+            if !effects.is_empty() {
+                self.pending = Some(Pending {
+                    label: Some(tool.0.clone()),
+                    settings,
+                });
+            }
+        }
+
         self.perform(
             vec![Step::Act { tool, name }],
             "action",
@@ -673,8 +874,30 @@ impl<'a> Session<'a> {
         // resolves. "A bit warmer" is relative to what the appliance reports
         // now, which no past cycle can supply and a machine on its first day
         // has none of.
+        // WHAT "NOW" MEANS, for each variable this request mentions.
+        //
+        // Readings alone were passed here, so a target stated relative to now
+        // could only resolve for an outcome a sensor covers. On a machine that
+        // sets a dial it cannot read back, that made the commonest request of
+        // all impossible: told its strength spans three positions, a model
+        // correctly asked for one step more than now, and the engine answered
+        // that there was no reading for it. The machine knew perfectly well
+        // which position the switch was in.
+        //
+        // So `now` resolves against the same evidence a correction is sized
+        // from - see `present` - rather than against a narrower slice of it.
+        // Only the variables mentioned are looked up, because a map of
+        // everything would be built on every turn to answer one question.
+        let known_now: std::collections::BTreeMap<_, _> = intent
+            .targets
+            .keys()
+            .filter_map(|variable| {
+                self.present(variable).map(|value| (variable.clone(), value))
+            })
+            .collect();
+
         let resolved =
-            adi_core::request::resolve_with(intent, &self.memory, &self.measured)?;
+            adi_core::request::resolve_with(intent, &self.memory, &known_now)?;
         let knowledge = self.domain.knowledge();
         let planner = Planner::new(self.declaration, self.skill, self.domain);
 
@@ -823,17 +1046,39 @@ impl<'a> Session<'a> {
             }
         }
 
+        // WHAT THIS DRINK IS BEING MADE TO, kept so that it can be
+        // remembered once the appliance says it is finished.
+        //
+        // Here and not later because this is the only place the figures exist
+        // in the form a later request needs them: a variable mapped to the
+        // quantity aimed at. By the time an invocation is built they are tool
+        // parameters - millilitres through a pump rather than grams in a cup -
+        // and "the same as last time" is stated about outcomes, not pumps.
+        //
+        // Held rather than remembered immediately, because nothing has been
+        // produced yet. `begin` starts an operation and returns; the drink
+        // exists a minute later, and a memory written now would record a cycle
+        // that a stop or a fault might mean never happened.
+        self.pending = Some(Pending {
+            // Absent where no style was named, rather than a made-up
+            // identifier. `adi.cycle.unnamed` stood here and reached a person:
+            // it is shown to a model and carried in the record, and it turned
+            // up in an answer about what the machine had done. A record with
+            // no label says nothing; one with an invented label says something
+            // false in the engine's own vocabulary.
+            label: resolved.style.clone(),
+            settings: targets.clone(),
+        });
+
         let mut goals = Vec::new();
         for (variable, target) in &targets {
             // What the outcome is now, which is what makes the difference
             // between a target and a correction. A reading the appliance has
             // just published outranks the last cycle: the cycle is what the
             // machine did, and the reading is where it stands.
-            let present = self
-                .measured
-                .get(variable)
-                .copied()
-                .or_else(|| self.memory.last().and_then(|r| r.setting(variable)));
+            // What the outcome is now, by the best evidence there is. See
+            // `present`, which holds the precedence.
+            let present = self.present(variable);
 
             goals.push(adi_core::request::as_diagnosis(
                 variable,
@@ -1028,18 +1273,159 @@ impl<'a> Session<'a> {
         &self.measured
     }
 
+    /// What an outcome is, estimated from the control that moves it.
+    ///
+    /// Only for an outcome nothing reports. The skill names the control, the
+    /// rate at which it moves the outcome, and one point on that line; the
+    /// engine knows where the control is. That places the outcome.
+    ///
+    /// Returns nothing unless all of it is available, because a partial answer
+    /// here is a confident number with no basis - which is worse than the
+    /// refusal it would replace. In particular an anchor with no known control
+    /// position gives nothing: the line is placed and the machine is not on it.
+    ///
+    /// The value carries no mark of being an estimate, and the record is where
+    /// that belongs: the response's `confidence` travels with the correction,
+    /// and the explainer is told not to quote a figure derived this way as
+    /// though it were measured.
+    /// Where an outcome stands, by the best evidence there is.
+    ///
+    /// Three sources in order, and the order is the point:
+    ///
+    ///   1. a reading the appliance has published - fact
+    ///   2. what the last cycle was SET to - what the machine was told
+    ///   3. what the skill says the control's present position means
+    ///
+    /// A reading is fact and a remembered setting is what the machine was
+    /// told, so both outrank an estimate. The estimate exists for the outcome
+    /// no reading will ever cover: a switch moves the dose and nothing weighs
+    /// it, so without it such a control is described in the skill and
+    /// unreachable by any request - a correction is sized from where an
+    /// outcome is, and nothing knew.
+    ///
+    /// HELD IN ONE PLACE because it is needed twice and the two uses had
+    /// drifted. Sizing a correction used the whole chain; resolving a target
+    /// stated relative to `now` looked only at readings and gave up. So a
+    /// machine would accept "make it stronger" as a goal and refuse it as a
+    /// request, and the message named a missing reading rather than saying
+    /// what it could not do.
+    pub(crate) fn present(
+        &self,
+        variable: &adi_protocol::ids::VariableId,
+    ) -> Option<Quantity> {
+        self.measured
+            .get(variable)
+            .copied()
+            .or_else(|| self.memory.last().and_then(|r| r.setting(variable)))
+            .or_else(|| self.estimated(variable))
+    }
+
+    fn estimated(&self, variable: &adi_protocol::ids::VariableId) -> Option<Quantity> {
+        let skill = self.skill?;
+
+        for response in &skill.responses {
+            if response.variable != *variable {
+                continue;
+            }
+            let anchor = response.anchor.as_ref()?;
+
+            // Where the control is now. The exact key, since a parameter name
+            // is unique only within its tool.
+            let key = Self::setting_key(&response.tool.0, &response.parameter);
+            let at = self.believed.get(&key)?;
+
+            // The outcome at the anchor, plus the slope times the distance the
+            // control has moved from it.
+            let value = anchor.is + (at.value - anchor.at) * response.per_unit;
+            return Some(Quantity::new(value, response.unit));
+        }
+
+        None
+    }
+
+    /// Where every control is set, as far as the engine can know.
+    ///
+    /// The counterpart to `measurements`. Both are needed and they answer
+    /// different questions: a reading says what the machine senses, and this
+    /// says what it has been told to do. A request to change something is
+    /// relative to the latter, and a model shown only the former has to guess
+    /// a starting position or decline.
+    ///
+    /// Each entry carries what the control moves, where the skill declares it,
+    /// and the range and step it accepts. The range and step are what let an
+    /// answer be honest about a control with three positions.
+    ///
+    /// Only what the engine has evidence for. A parameter nobody has set and
+    /// the appliance has not reported is absent rather than guessed at, which
+    /// is the same discipline `present_settings` keeps for the planner.
+    pub fn controls(&self) -> Vec<Control> {
+        let mut out = Vec::new();
+
+        for (key, value) in &self.believed {
+            let Some((tool_id, parameter)) = key.split_once('#') else {
+                continue;
+            };
+            let Some(tool) = self.declaration.tools.iter().find(|t| t.id.0 == tool_id) else {
+                continue;
+            };
+            let Some(declared) = tool.parameters.get(parameter) else {
+                continue;
+            };
+            let Some(range) = declared.range() else {
+                continue;
+            };
+
+            out.push(Control {
+                tool: tool_id.to_string(),
+                parameter: parameter.to_string(),
+                value: *value,
+                // The skill is what says a control serves an outcome, and it
+                // says so explicitly: tool, parameter, variable. Nothing here
+                // infers it from a name.
+                moves: self.skill.and_then(|skill| {
+                    skill
+                        .responses
+                        .iter()
+                        .find(|r| r.tool.0 == tool_id && r.parameter == parameter)
+                        .map(|r| r.variable.0.clone())
+                }),
+                min: range.min,
+                max: range.max,
+                step: range.resolution,
+            });
+        }
+
+        out
+    }
+
     /// The parameter an index pair names, by the order both sides read from
     /// the declaration: tools in the order written, parameters sorted by name
     /// within each. `adi generate-c` emits the appliance's tables from the
     /// same two orderings, so an index means one thing on both sides.
     fn parameter_name(&self, tool: u16, parameter: u16) -> Option<String> {
-        self.declaration
-            .tools
-            .get(usize::from(tool))?
-            .parameters
-            .keys()
-            .nth(usize::from(parameter))
-            .cloned()
+        let tool = self.declaration.tools.get(usize::from(tool))?;
+        let parameter = tool.parameters.keys().nth(usize::from(parameter))?;
+        Some(Self::setting_key(&tool.id.0, parameter))
+    }
+
+    /// How a mechanism's position is keyed.
+    ///
+    /// TOOL AND PARAMETER, not the parameter alone. A parameter name is only
+    /// unique within its tool, and on a real machine the same word recurs: a
+    /// Jura declares `level` on both the strength setting and the temperature
+    /// setting, and `volume` on all three of its brew tools.
+    ///
+    /// Keyed by the parameter alone, those share one slot. Setting the
+    /// strength then overwrote the believed temperature, and a later request
+    /// to make the drink hotter was sized from where the STRENGTH was. Both
+    /// run from 1 to 3, so the result stayed inside the declared range, passed
+    /// every check, and was sent. Nothing reported anything: the only symptom
+    /// was a machine that occasionally came out at the wrong temperature.
+    ///
+    /// The separator is one a semantic identifier cannot contain, so a key
+    /// cannot be forged by a tool named to look like a pair.
+    fn setting_key(tool: &str, parameter: &str) -> String {
+        format!("{tool}#{parameter}")
     }
 
     /// Move the envelope's clock forward.
@@ -1169,8 +1555,10 @@ impl<'a> Session<'a> {
             // engine believe a parameter had changed because something
             // unrelated ran.
             if let Step::Correct(correction) = step {
-                self.believed
-                    .insert(correction.parameter.clone(), correction.absolute);
+                self.believed.insert(
+                    Self::setting_key(&correction.tool.0, &correction.parameter),
+                    correction.absolute,
+                );
             }
         }
 
@@ -1696,10 +2084,10 @@ impl<'a> Session<'a> {
     /// "the same as last time" means the same settings. What came out is the
     /// result of those, and asking for a result directly is a target, not a
     /// memory.
-    fn remember(&mut self, cycle: &Cycle, style: &str) {
+    fn remember(&mut self, cycle: &Cycle, style: Option<&str>) {
         self.memory.push(Remembered {
             cycle_id: cycle.cycle_id.clone(),
-            style: Some(style.to_string()),
+            style: style.map(str::to_string),
             settings: cycle.settings.clone(),
             feedback: cycle.feedback.clone(),
         });
@@ -1730,8 +2118,25 @@ impl<'a> Session<'a> {
             None => BTreeMap::new(),
         };
 
-        for (parameter, value) in &self.believed {
-            present.insert(parameter.clone(), *value);
+        for (key, value) in &self.believed {
+            // The exact key, which is what a planner holding a candidate
+            // should ask for.
+            present.insert(key.clone(), *value);
+
+            // AND the bare parameter name, for the fallback above. A cycle may
+            // record a setting under a name that only matches a parameter
+            // loosely, and `current_settings` resolves that by suffix; this
+            // keeps that path working rather than quietly withdrawing it.
+            //
+            // Ambiguous by construction where two tools share a parameter
+            // name, which is exactly why the exact key exists and is tried
+            // first. `or_insert` rather than `insert` so that a bare name,
+            // once taken, is not reassigned by a later tool: a reader falling
+            // back to it gets a stable answer instead of one that depends on
+            // map order.
+            if let Some((_, parameter)) = key.split_once('#') {
+                present.entry(parameter.to_string()).or_insert(*value);
+            }
         }
 
         present

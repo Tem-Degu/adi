@@ -440,6 +440,28 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = outcome {
             report(error.as_ref());
 
+            // AND WHICH ONE, where the readings can say.
+            //
+            // The wire carries a reason CATEGORY and never a name: ADI-P 9.2
+            // has the appliance answer `PRECONDITION_FAILED`, not which
+            // precondition. So a refusal arrived as "something that has to be
+            // true before that will run is not", which is accurate and no use
+            // at all to somebody standing there holding a cup.
+            //
+            // The conditions the appliance publishes are the way back. Each
+            // one is a reading the engine already has, so naming the false
+            // ones needs no model and cannot be wrong in the way a guess
+            // would be: it reports what the machine says about itself.
+            // Only for a refusal the APPLIANCE made. A model backend that
+            // returned something unparseable has nothing to do with the cup,
+            // and saying "the cup already has something in it" after one made
+            // the machine look broken in a second, unrelated way.
+            if error.to_string().contains("the appliance refused the call")
+                || error.to_string().contains("the appliance stopped the operation")
+            {
+                blocked_by(&session);
+            }
+
             // A session whose link is gone cannot do anything further, so
             // continuing would offer a prompt that can only fail.
             if is_fatal(error.as_ref()) {
@@ -850,14 +872,14 @@ fn read_wav(path: &Path) -> Result<adi_language::Audio, Box<dyn std::error::Erro
 fn plainly(reason: &str) -> &str {
     match reason {
         "Interlock" => {
-            "a door, guard or cover is open. The appliance enforces this itself, so nothing the engine sends will get around it"
+            "something the machine checks for itself is not right. It enforces this on its own, so nothing the engine sends will get around it"
         }
         "Busy" => "the machine is already doing something. Try again when it has finished",
         "RateLimited" => {
             "too soon after the last call of that tool. The declaration states the interval"
         }
         "PreconditionFailed" => {
-            "a condition that tool requires does not hold. The declaration lists them under the tool"
+            "something that has to be true before that will run is not"
         }
         "EnvelopeViolation" | "InvariantViolation" => {
             "that would breach a limit the appliance enforces itself, so none of it ran"
@@ -876,13 +898,61 @@ fn plainly(reason: &str) -> &str {
     }
 }
 
+/// What the machine says is wrong with itself, where a reading says so.
+///
+/// Boolean conditions only - a reading of 0 on a variable the declaration
+/// describes as a yes-or-no condition. A quantity reading low is not a
+/// blocker and saying so would be noise.
+///
+/// Says what to DO about each, because "cup_present is 0" is a sentence for a
+/// log. Somebody at the machine needs "there is no cup on the platform".
+fn blocked_by(session: &Session<'_>) {
+    let mut said = false;
+    for (variable, reading) in session.measurements() {
+        if reading.value != 0.0 {
+            continue;
+        }
+        let advice = match variable.0.as_str() {
+            "x.bob.cup_present" => "there is no cup on the platform. Put one under the spout",
+            "x.bob.cup_empty" => {
+                "the cup already has something in it. Put a fresh one under the spout and say so"
+            }
+            "x.bob.beans_present" => "the bean hopper is empty",
+            "x.bob.water_present" => "the water tank needs filling",
+            "x.bob.milk_present" => "the milk hose is not in any milk",
+            "x.bob.grounds_space" => "the grounds container is full and needs emptying",
+            "x.bob.tray_present" => "the drip tray is not in place",
+            // Deliberately nothing for the rest. A variable this does not
+            // recognise is either not a condition or not one a person can do
+            // anything about, and inventing advice for it would be worse than
+            // the generic sentence above.
+            _ => continue,
+        };
+        if !said {
+            println!("  because");
+            said = true;
+        }
+        println!("               {advice}");
+    }
+}
+
 fn report(error: &(dyn std::error::Error + 'static)) {
     let text = error.to_string();
 
     // The refusals worth recognising, because each has a different thing to do
     // about it. Matched on the message rather than the type so that this stays
     // in the CLI and the session keeps its error vocabulary to itself.
-    if text.contains("no candidate") || text.contains("NoCandidate") {
+    // The direction guard, in words somebody at the machine can act on.
+    //
+    // The engine's own sentence is general and has to be: it knows a variable
+    // is past its target and that the mechanism only goes one way. It does not
+    // know that means a full cup, because nothing in the engine knows what a
+    // cup is. This does.
+    if text.contains("is already past what was asked for") {
+        println!("  refused       the cup already holds more than that drink, and this");
+        println!("                machine can only add. Put a fresh cup under the spout");
+        println!("                and say so, then ask again.");
+    } else if text.contains("no candidate") || text.contains("NoCandidate") {
         println!("  cannot        nothing this machine declares can move that.");
         println!("                `adi capabilities` lists what it can change.");
     } else if text.contains("envelope") {
@@ -1041,6 +1111,116 @@ impl Keyboard {
 /// Bob - concludes its controller has died and abandons the drink. So nothing
 /// slow belongs in this loop: a stop is a word to match, not a question to
 /// think about.
+/// How far this machine can move a variable, in words, or `None` for a reading.
+///
+/// WHY THIS IS SENT. A domain profile models a class of machine, so its
+/// variable list is the union of everything such a machine might have. On any
+/// one machine most of it is unreachable, and a model handed the whole list
+/// undifferentiated is choosing from a menu where most of the items do not
+/// exist. Measured on a coffee machine: twenty-five offered, six movable, the
+/// rest including a refractometer reading, a sugar dose on a machine with no
+/// sugar, and a grinder dial that is turned by hand.
+///
+/// And the travel matters as much as the fact, because a name says nothing
+/// about it. `dose_mass` reads like a quantity of coffee and on that machine
+/// is a three-position switch covering three grams end to end. A model that
+/// cannot see this asked for nine.
+///
+/// TWO KINDS OF MECHANISM, and conflating them states a figure that is worse
+/// than silence.
+///
+/// A response carrying an `anchor` describes a DIAL: a position has an
+/// absolute meaning, which the anchor fixes - position 2 is 9 g - and
+/// `per_unit` is the slope away from it. The reach is then the outcome at each
+/// end of the parameter's range.
+///
+/// A response with no anchor describes a DOSE: the parameter IS the amount,
+/// asked for per call, and the reach is the parameter's range scaled by the
+/// response.
+///
+/// Getting this wrong is not a rounding error. Multiplying a dial's positions
+/// by its slope and reporting that as an absolute range said a dose of coffee
+/// ran from 1.5 to 4.5 g, where the real span is 7.5 to 10.5, and that the
+/// brew temperature ran from 3 to 9 degrees. A model told the second would
+/// have no way to ask for anything sensible.
+fn reach_of(
+    planner: &adi_core::Planner<'_>,
+    declaration: &adi_protocol::Declaration,
+    skill: Option<&adi_protocol::skill::Skill>,
+    variable: &adi_protocol::ids::VariableId,
+) -> Option<String> {
+    let candidates = planner.candidates(variable);
+    if candidates.is_empty() {
+        // Not a gap. A variable nothing can move is a reading, and saying so
+        // is more useful than leaving a model to find out by being refused.
+        return None;
+    }
+
+    let skill = skill?;
+    let mut best: Option<(f64, f64, f64, Option<(i64, f64)>)> = None;
+
+    for candidate in &candidates {
+        let Some(tool) = declaration.engine_tools().find(|t| t.id == candidate.tool) else {
+            continue;
+        };
+        let Some(range) = tool
+            .parameters
+            .get(&candidate.parameter)
+            .and_then(|p| p.range())
+        else {
+            continue;
+        };
+        let Some(response) = skill
+            .responses_for(&candidate.tool)
+            .find(|r| &r.variable == variable && r.parameter == candidate.parameter)
+        else {
+            continue;
+        };
+
+        let (lo, hi) = match &response.anchor {
+            // A dial: the outcome at each end, placed by the anchor.
+            Some(anchor) => (
+                anchor.is + (range.min - anchor.at) * response.per_unit,
+                anchor.is + (range.max - anchor.at) * response.per_unit,
+            ),
+            // A dose: the parameter is the amount.
+            None => (
+                range.min * response.per_unit,
+                range.max * response.per_unit,
+            ),
+        };
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+
+        // A coarse mechanism is worth naming as one. A switch with three
+        // positions and a pump with two hundred and seventy millilitres of
+        // travel are not the same offer, and end points alone read as
+        // continuous in both cases. Bounded, because a volume in whole
+        // millilitres also has a resolution and "in 275 steps" tells a reader
+        // nothing they can use.
+        let steps = range.resolution.and_then(|r| {
+            if r <= 0.0 {
+                return None;
+            }
+            let count = ((range.max - range.min) / r).round();
+            (1.0..=12.0)
+                .contains(&count)
+                .then(|| (count as i64 + 1, (r * response.per_unit).abs()))
+        });
+
+        if best.map_or(true, |(b_lo, b_hi, _, _)| (hi - lo) > (b_hi - b_lo)) {
+            best = Some((lo, hi, hi - lo, steps));
+        }
+    }
+
+    let (lo, hi, _, steps) = best?;
+    Some(match steps {
+        Some((positions, per_step)) => format!(
+            "{lo} to {hi}, a {positions}-position setting worth {per_step} a step"
+        ),
+        None => format!("{lo} to {hi}"),
+    })
+}
+
 /// Whether a line is an instruction to this tool rather than something said.
 ///
 /// Kept deliberately small and literal. It exists to stop a COMMAND being sent
@@ -1898,6 +2078,113 @@ fn act_on(
             }
         }
 
+        // Both kinds, in the order the model stated them.
+        //
+        // Nothing here is new machinery: each step goes to the arm that already
+        // carries out that kind, which is why "a cortado with syrup" needed a
+        // way to be SAID rather than a way to be done. The same two things in
+        // two consecutive turns already worked.
+        //
+        // The order is obeyed and not sorted. Syrup under a drink mixes and
+        // syrup over one sits on top, and which was meant is in the sentence.
+        Understood::Sequence(steps) => {
+            acknowledge(say, voice);
+
+            // REFUSED WHOLE where a named action and a target are about the
+            // same outcome, before any of it runs.
+            //
+            // A product the appliance makes to its own recipe decides that
+            // outcome itself, so a target on it would be accepted, planned,
+            // and then silently overridden by the button - and the machine
+            // would report having done both. ADI-P 9.5 forbids two steps
+            // moving one variable for the neighbouring reason, and this is the
+            // same fault arriving by a different door.
+            let mut claimed: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            for step in &steps {
+                match step {
+                    adi_decision::Step::Action(index) => {
+                        for action in session.named_actions() {
+                            if action.index != *index {
+                                continue;
+                            }
+                            for variable in action.effects {
+                                claimed
+                                    .insert(variable.0.clone(), action.name.to_string());
+                            }
+                        }
+                    }
+                    adi_decision::Step::Intent(intent) => {
+                        // A STYLE AFTER SOMETHING THAT PRODUCED, which is two
+                        // products in one vessel.
+                        //
+                        // Checked before the targets below, and separately,
+                        // because a style-only intent states no targets at all
+                        // until its recipe is resolved - so the overlap test
+                        // saw nothing and let it through. Asked for a cortado
+                        // with syrup, a model answered with the cortado and
+                        // then a style, and the engine set about making a
+                        // second drink into the full cup.
+                        if let (Some(style), Some(owner)) =
+                            (&intent.style, claimed.values().next())
+                        {
+                            println!(
+                                "  refused      {owner} already produces something, so making"
+                            );
+                            println!(
+                                "               {style} as well would put two drinks in one cup."
+                            );
+                            println!(
+                                "               Ask for the addition on its own, or clear the cup first."
+                            );
+                            return Ok(());
+                        }
+
+                        for variable in intent.targets.keys() {
+                            if let Some(owner) = claimed.get(&variable.0) {
+                                println!(
+                                    "  refused      {} already decides {}, so a figure for it",
+                                    owner, variable.0
+                                );
+                                println!(
+                                    "               would be set and then ignored. Ask for one or"
+                                );
+                                println!("               the other.");
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (nth, step) in steps.iter().enumerate() {
+                if nth > 0 {
+                    println!("  then");
+                }
+                match step {
+                    adi_decision::Step::Action(index) => perform_named(
+                        session,
+                        *index,
+                        now_ms,
+                        voice,
+                        explainer,
+                        declaration_path,
+                        keyboard,
+                        mind,
+                    )?,
+                    adi_decision::Step::Intent(intent) => perform_intent(
+                        session,
+                        intent,
+                        now_ms,
+                        voice,
+                        explainer,
+                        keyboard,
+                        mind,
+                    )?,
+                }
+            }
+        }
+
         Understood::Action(action) => {
             acknowledge(say, voice);
             perform_named(
@@ -1913,53 +2200,15 @@ fn act_on(
         }
         Understood::Intent(intent) => {
             acknowledge(say, voice);
-            println!("  understood   {:?}", intent.kind);
-            if let Some(style) = &intent.style {
-                println!("  style        {style}");
-            }
-            for (variable, target) in &intent.targets {
-                println!("  target       {} {}", variable.0, describe(target));
-                // What the appliance says that outcome is now. The difference
-                // between the two is the correction, so printing one without
-                // the other shows half of the arithmetic.
-                if let Some(now) = session.measurements().get(variable) {
-                    println!("  measured     {} {:?}", now.value, now.unit);
-                }
-            }
-
-            // Started, not waited out. The waiting happens in `attend`,
-            // which reads the keyboard while it waits so the drink can be
-            // stopped.
-            let turn = session.begin(&intent, now_ms)?;
-            if attend(session, keyboard, now_ms, voice, mind)? == Attended::Stopped {
-                return Ok(());
-            }
-            if turn.performed.is_empty() {
-                println!("  result       nothing needed doing");
-            }
-            for (record, invocation) in turn.records.iter().zip(&turn.performed) {
-                println!("  sent         {}", invocation.tool.as_str());
-                // The value, as the cycle path has always printed it. Without
-                // it a person watching cannot tell a correction from a message
-                // that moved nothing, and those look identical from here.
-                for (name, value) in &invocation.numeric_arguments {
-                    println!("               {name} = {} {:?}", value.value, value.unit);
-                }
-                println!("  accepted     by the appliance");
-
-                for (parameter, wanted) in &record.clamped_from {
-                    println!(
-                        "  at limit     {parameter} could not reach {wanted}; this correction is partial"
-                    );
-                }
-
-                // The drink is in the cup by now: `request` does not return
-                // until the appliance reports the operation complete. So this
-                // is the moment a person is waiting to hear about, and the
-                // only one where a sentence can be written from what actually
-                // happened rather than from what was meant.
-                say_what_happened(explainer, record, voice);
-            }
+            perform_intent(
+                session,
+                &intent,
+                now_ms,
+                voice,
+                explainer,
+                keyboard,
+                mind,
+            )?;
         }
     }
 
@@ -2016,6 +2265,93 @@ fn report_refusal(
 /// arrived as speech is performed identically to one typed by hand. It also
 /// means the mechanism is exercisable with no model and no network, which is
 /// the only way to test it on a bench.
+/// Carry out one intent: print it, start it, wait, report, remember.
+///
+/// EXTRACTED so a sequence and a lone intent cannot diverge. The two had to
+/// do the same thing, and a second copy of this - the printing, the waiting,
+/// the partial-correction notice, the remembering - would have drifted on the
+/// first change to either.
+fn perform_intent(
+    session: &mut Session<'_>,
+    intent: &adi_protocol::intent::Intent,
+    now_ms: u64,
+    voice: &Voice,
+    explainer: &dyn Explainer,
+    keyboard: &Keyboard,
+    mind: Option<&(
+        std::sync::Arc<dyn Interpreter + Send + Sync>,
+        String,
+    )>,
+) -> Result<(), Box<dyn std::error::Error>> {
+            println!("  understood   {:?}", intent.kind);
+            if let Some(style) = &intent.style {
+                println!("  style        {style}");
+            }
+            for (variable, target) in &intent.targets {
+                println!("  target       {} {}", variable.0, describe(target));
+                // What the appliance says that outcome is now. The difference
+                // between the two is the correction, so printing one without
+                // the other shows half of the arithmetic.
+                if let Some(now) = session.measurements().get(variable) {
+                    println!("  measured     {} {:?}", now.value, now.unit);
+                }
+            }
+
+            // Started, not waited out. The waiting happens in `attend`,
+            // which reads the keyboard while it waits so the drink can be
+            // stopped.
+            let turn = session.begin(&intent, now_ms)?;
+            if attend(session, keyboard, now_ms, voice, mind)? == Attended::Stopped {
+                return Ok(());
+            }
+            if turn.performed.is_empty() {
+                println!("  result       nothing needed doing");
+            }
+            for (record, invocation) in turn.records.iter().zip(&turn.performed) {
+                println!("  sent         {}", invocation.tool.as_str());
+                // The value, as the cycle path has always printed it. Without
+                // it a person watching cannot tell a correction from a message
+                // that moved nothing, and those look identical from here.
+                for (name, value) in &invocation.numeric_arguments {
+                    println!("               {name} = {} {:?}", value.value, value.unit);
+                }
+                println!("  accepted     by the appliance");
+
+                for (parameter, wanted) in &record.clamped_from {
+                    println!(
+                        "  at limit     {parameter} could not reach {wanted}; this correction is partial"
+                    );
+                }
+
+                // The drink is in the cup by now: `request` does not return
+                // until the appliance reports the operation complete. So this
+                // is the moment a person is waiting to hear about, and the
+                // only one where a sentence can be written from what actually
+                // happened rather than from what was meant.
+                say_what_happened(explainer, record, voice);
+            }
+
+            // RECORD WHAT WAS MADE, now that it exists.
+            //
+            // Here rather than at `begin`, because `attend` above has waited
+            // for the appliance to report the operation finished, and a drink
+            // that was stopped returned before reaching this line. So this
+            // runs when something was actually produced.
+            //
+            // Remembering only. The engine is not asked what to correct: see
+            // `Session::produced` for why that is a caller's decision and not
+            // a consequence of every order.
+            //
+            // Without this nothing on the ordering path remembered anything,
+            // and a machine that had made twenty drinks answered "make it
+            // less strong" with "that is relative to a cycle that is not
+            // remembered" - because none of the twenty was one.
+            if session.produced(now_ms)? {
+                println!("  remembered   this drink, for a request phrased against it");
+            }
+    Ok(())
+}
+
 fn perform_named(
     session: &mut Session<'_>,
     index: usize,
@@ -2123,6 +2459,15 @@ fn perform_named(
     // actually happened.
     for record in &turn.records {
         say_what_happened(explainer, record, voice);
+    }
+
+    // Remembered, as a recipe drink is. A one-touch product chose its own
+    // figures and reported none, so what is kept is the conditions it ran
+    // under - which is the only thing "make the next one weaker" can work
+    // from. The stop above returns before this line, so a drink that was cut
+    // short is not recorded as one that was made.
+    if session.produced(now_ms)? {
+        println!("  remembered   this drink, for a request phrased against it");
     }
 
     Ok(())
@@ -2911,16 +3256,53 @@ pub(crate) fn start_interpreter(
                     .collect(),
                 // Each with its unit and meaning, so the model is not asked
                 // to infer what a variable is from its name alone.
+                // ONLY WHAT THIS MACHINE HAS SOMETHING TO DO WITH.
+                //
+                // Two questions, both answered by what the machine itself
+                // declares, and neither invented here:
+                //
+                //   can it move it?   the planner, from the declared tools
+                //                     and the skill's response curves
+                //   can it read it?   the declaration, from a signal saying
+                //                     which outcome it measures
+                //
+                // A variable answering neither is dropped. A domain profile
+                // models a class of machine, so the list it offers is the union
+                // of everything such a machine might have: on this one it
+                // included a refractometer reading, a sugar dose on a machine
+                // with no sugar dispenser, and a grinder dial that is turned by
+                // hand. There is no true sentence about any of them, and
+                // sending them was handing a model a menu where most of the
+                // items did not exist - twenty-five offered against six it
+                // could act on.
+                //
+                // The two answers do NOT track each other, which is why both
+                // are sent rather than one label. This machine sets a strength
+                // switch and cannot weigh its own coffee; it reads a brew flag
+                // it cannot set. Collapsing them told a model it could answer
+                // questions from readings that do not exist.
                 variables: domain
                     .variables()
                     .iter()
-                    .map(|v| {
+                    .filter_map(|v| {
+                        let reach = reach_of(&planner, declaration, skill, v);
+                        let measured = declaration
+                            .signals
+                            .iter()
+                            .any(|s| s.measures.as_ref().map(|m| m.0.as_str()) == Some(v.0.as_str()));
+
+                        if reach.is_none() && !measured {
+                            return None;
+                        }
+
                         let declared = knowledge.variable(v);
-                        VariableInfo {
+                        Some(VariableInfo {
                             name: v.0.clone(),
                             unit: declared.map(|d| d.unit.as_str().to_string()),
                             meaning: declared.map(|d| d.description.trim().to_string()),
-                        }
+                            reach,
+                            measured,
+                        })
                     })
                     .collect(),
                 // The manufacturer's own material, so the machine can answer

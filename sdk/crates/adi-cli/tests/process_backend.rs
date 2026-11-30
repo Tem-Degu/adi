@@ -76,11 +76,19 @@ fn variables() -> Vec<VariableInfo> {
     // backend that assumes every variable has a meaning is caught here.
     vec![
         VariableInfo {
+            // No machine behind this fixture, so nothing can be reached and
+            // nothing is measured.
+            reach: None,
+            measured: false,
             name: "sugar_mass".into(),
             unit: Some("g".into()),
             meaning: Some("Sugar added to the drink. A preference.".into()),
         },
         VariableInfo {
+            // No machine behind this fixture, so nothing can be reached and
+            // nothing is measured.
+            reach: None,
+            measured: false,
             name: "shot_time".into(),
             unit: None,
             meaning: None,

@@ -55,6 +55,31 @@ pub struct Response {
     /// conservative defaults rather than extrapolating.
     #[serde(default)]
     pub valid_range: Option<ValidRange>,
+    /// Where the outcome sits at a known parameter position.
+    ///
+    /// `per_unit` gives the slope of the relationship; this gives a point on
+    /// it. Without one the relationship is a direction with no position, and
+    /// an outcome the appliance does not measure cannot be aimed at.
+    ///
+    /// WHY IT IS NEEDED AT ALL. For an outcome the appliance measures, the
+    /// appliance supplies the position and the slope does the rest. A control
+    /// whose outcome is NOT measured has no such source: a grinder setting
+    /// moves the dose and no scale inside the machine weighs it, a damper
+    /// moves a temperature nothing reports. Such a control could be described
+    /// and never reached, because a correction is sized from where an outcome
+    /// is to where it should be, and nothing knew where it was.
+    ///
+    /// AN ESTIMATE, AND MEANT TO READ AS ONE. It states what a manufacturer
+    /// believes its own control does, at the `confidence` the response already
+    /// carries. It is not a measurement and MUST NOT be reported to a person
+    /// as one: a machine that says "I used nine grams" about a figure derived
+    /// from a notch and a slope is inventing precision nobody has. What it
+    /// may say is which way it moved the control.
+    ///
+    /// Absent is the right answer where the outcome IS measured, and an engine
+    /// MUST prefer a reading over this wherever both exist.
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
     /// 0 to 1. Sizes correction steps and decides how far to trust the declared
     /// figure against the engine's own observations.
     #[serde(default = "default_confidence")]
@@ -69,6 +94,20 @@ fn default_confidence() -> f64 {
 pub struct ValidRange {
     pub min: f64,
     pub max: f64,
+}
+
+/// One known point on a control's response: at this setting, about this
+/// outcome.
+///
+/// Two numbers and nothing else. With `per_unit` for the slope, a single point
+/// places the whole relationship, so a three-position dial needs one entry
+/// rather than three and cannot describe itself inconsistently.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Anchor {
+    /// The parameter's value, in the parameter's own unit.
+    pub at: f64,
+    /// What the outcome is then, in the response's `unit`.
+    pub is: f64,
 }
 
 impl ValidRange {

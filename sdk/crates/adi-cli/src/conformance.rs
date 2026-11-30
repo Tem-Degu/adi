@@ -408,6 +408,12 @@ fn run_case(
                         actions.len()
                     )]);
                 }
+                Ok(adi_decision::Understood::Sequence(steps)) => {
+                    return Outcome::Fail(vec![format!(
+                        "the interpreter returned a sequence of {} steps instead                          of stating a target; a conformance case is one request                          against one expected plan and cannot express a series",
+                        steps.len()
+                    )]);
+                }
                 Ok(adi_decision::Understood::Clarify { question, because }) => {
                     return Outcome::Fail(vec![format!(
                         "the interpreter asked '{question}' rather than acting ({because})"

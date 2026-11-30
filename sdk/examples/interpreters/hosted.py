@@ -20,8 +20,8 @@ Three things sdk/README.md says to get right, all of them below.
   its own. While it blocks it stops sending heartbeats, so a stalled
   connection would trip the appliance's failsafe after control_timeout_ms and
   present as a mystery hardware fault. REQUEST_TIMEOUT is set well inside the
-  6000 ms bob.yaml declares, and an expiry returns a question rather than
-  raising.
+  control_timeout_ms the declaration states, and an expiry returns a
+  question rather than raising.
 
   A schema, not an instruction. Instruction is advice; a schema is not. The
   schema below is built from each request, so the model can only name a
@@ -71,15 +71,15 @@ API_URL = "https://api.openai.com/v1/chat/completions"
 #   gpt-4.1       1.1 - 1.4 s
 #
 # So the obvious trade - accuracy for speed - turned out not to exist. gpt-4.1
-# is both the faster of the three and the stronger of the two cheap ones. Bob's
-# real prompts are much larger than that test's, so treat these as a floor.
+# is both the faster of the three and the stronger of the two cheap ones. A
+# real prompt is much larger than that test's, so treat these as a floor.
 MODEL = (
     sys.argv[1]
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
     else os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 )
-# This MUST stay below the machine's control_timeout_ms, which is 6000 ms in
-# bob.yaml. The engine blocks here and stops sending heartbeats meanwhile, so
+# This MUST stay below the machine's control_timeout_ms, which the declaration
+# states and was six seconds on the appliance these were measured against. The
 # a timeout longer than that deadline means the appliance decides the link is
 # dead and enters its safe state - and the cause is not remotely obvious from
 # the symptom. Measured latency on this model is around 1 s, so four seconds
@@ -96,7 +96,8 @@ MODEL = (
 # coffee presents as a mystery hardware fault.
 #
 # So ten seconds is safe for a call made at the prompt, and would NOT be safe
-# for one made during a drink - Bob's tolerance is six. Anything that comes to
+# for one made while the machine is running - six seconds was the tolerance on
+# the appliance these were measured against. Anything that comes to
 # ask a question mid-operation needs its own, tighter limit, well inside that
 # machine's control_timeout_ms.
 REQUEST_TIMEOUT = float(os.environ.get("ADI_HTTP_TIMEOUT", "10.0"))
@@ -156,6 +157,35 @@ Where someone asks for TWO OR MORE of the numbered actions in one breath -
 their numbers in the order they should happen. Each is carried out in turn, and
 a failure stops the rest, which is why the order is yours to get right. Use it
 only for a genuine sequence; a single action is "action".
+
+WHERE A REQUEST NEEDS BOTH A NUMBERED ACTION AND A MEASURED AMOUNT, use
+reply_type "sequence". This is the answer to "a cortado with syrup", and to
+anything of that shape: one of the machine's own products, plus something that
+has to be stated as a quantity.
+
+Each entry is one step, carried out in the order you give. An entry is either
+an action - set its `action` to the number, leave the rest null - or an
+addition: `action` null, `kind` "adjust", `targets` holding what to add, and
+`style` LEFT NULL.
+
+Leave the style null on an addition. A style means "make this drink", and the
+drink is already named by the action step - so a style there asks for a second
+drink in the same cup, which the engine refuses. One drink, then what goes in
+it. Give at least two steps; a single step of either kind has its own
+reply_type.
+
+THE ORDER IS YOURS AND IT MATTERS. Syrup under a drink mixes into it; syrup
+poured over one sits on top. Which was asked for is in the sentence, so put the
+steps in the order the person meant rather than in the order you thought of
+them.
+
+Do not use it where the action already decides the thing being asked for. The
+machine's own products are made to its recipe: a cortado's coffee and milk are
+the machine's to choose, so a target for either would be set and then ignored,
+and the engine refuses the whole request rather than appear to obey. "A cortado
+with more coffee" is a request to turn down, by asking whether they would like
+a drink you can build instead. "A cortado with syrup" is fine, because syrup is
+nothing the cortado decides.
 
 Where the person asked for one of the numbered actions rather than for an
 outcome, use reply_type "action" and give its number. Those are the things the
@@ -320,6 +350,7 @@ def interpreter_schema(request):
     strict structured output does not accept. This is the same contract
     expressed flat, and interpret() converts it back.
     """
+
     variables = [v["name"] for v in request.get("variables", [])] or ["none"]
     # Every unit the protocol knows, from adi-protocol/src/units.rs. Left as a
     # free string, a model once returned "ml'}]}]}" and the engine refused the
@@ -331,6 +362,42 @@ def interpreter_schema(request):
     ]
     styles = [s["name"] for s in request.get("styles", []) or []]
     materials = list(request.get("materials", []) or [])
+
+    # Lifted out and used twice: on its own, and inside a sequence step.
+    # Two copies would drift, and a sequence accepting a target shape the
+    # lone arm does not is a hole nothing would report.
+    target = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "variable",
+            "mode",
+            "value",
+            "unit",
+            "of",
+            "scale",
+            "offset_value",
+            "offset_unit",
+        ],
+        "properties": {
+            "variable": {"type": "string", "enum": variables},
+            # A relation is stated, never resolved: the engine
+            # holds the memory and does the arithmetic. A backend
+            # that returned "4 g" would have to be trusted to
+            # remember correctly and to divide correctly, and would
+            # be wrong silently when it did not.
+            "mode": {"type": "string", "enum": ["absolute", "relative"]},
+            "value": {"type": ["number", "null"]},
+            "unit": {"type": ["string", "null"], "enum": units + [None]},
+            "of": {"type": ["string", "null"]},
+            "scale": {"type": ["number", "null"]},
+            "offset_value": {"type": ["number", "null"]},
+            "offset_unit": {
+                "type": ["string", "null"],
+                "enum": units + [None],
+            },
+        },
+    }
 
     return {
         "type": "object",
@@ -353,7 +420,7 @@ def interpreter_schema(request):
             "reply_type": {
                 "type": "string",
                 "enum": ["intent", "clarify", "answer"]
-                + (["action", "actions"] if actions else []),
+                + (["action", "actions", "sequence"] if actions else []),
             },
             # Narrowed to the numbers the engine actually offered, so a model
             # cannot name an action this machine does not declare. The engine
@@ -370,6 +437,43 @@ def interpreter_schema(request):
                 "items": {"type": "integer", "enum": actions},
                 "minItems": 2,
             },
+            # BOTH KINDS, in the order they should happen.
+            #
+            # "A cortado with syrup" is one of the machine's own products and
+            # an amount. An amount reaches the machine only as a target, and
+            # the arms above hold one kind each - so without this a model could
+            # name the drink and lose the syrup, state the syrup and lose the
+            # drink, or ask. It asked, every time, for the commonest addition
+            # there is.
+            #
+            # Each step is still either an index the engine offered or an
+            # intent of exactly the shape above, so nothing opens up: the
+            # engine carries each out on its own, through the envelope and with
+            # its own record.
+            "sequence": {
+                "type": ["array", "null"],
+                "minItems": 2,
+                # Bounded, so a request cannot become a programme.
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["action", "kind", "style", "targets"],
+                    "properties": {
+                        # Set for an action step; null for an intent step.
+                        "action": {
+                            "type": ["integer", "null"],
+                            "enum": actions + [None],
+                        },
+                        "kind": {
+                            "type": ["string", "null"],
+                            "enum": ["produce", "adjust", None],
+                        },
+                        "style": {"type": ["string", "null"]},
+                        "targets": {"type": ["array", "null"], "items": target},
+                    },
+                },
+            },
             # What to say out loud while the machine does it. Beside the
             # decision, never inside it: nothing parses this, it is spoken and
             # discarded, so it cannot carry a tool name or a quantity into the
@@ -383,38 +487,7 @@ def interpreter_schema(request):
             "material": {"type": ["string", "null"], "enum": materials + [None]},
             "targets": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": [
-                        "variable",
-                        "mode",
-                        "value",
-                        "unit",
-                        "of",
-                        "scale",
-                        "offset_value",
-                        "offset_unit",
-                    ],
-                    "properties": {
-                        "variable": {"type": "string", "enum": variables},
-                        # A relation is stated, never resolved: the engine
-                        # holds the memory and does the arithmetic. A backend
-                        # that returned "4 g" would have to be trusted to
-                        # remember correctly and to divide correctly, and would
-                        # be wrong silently when it did not.
-                        "mode": {"type": "string", "enum": ["absolute", "relative"]},
-                        "value": {"type": ["number", "null"]},
-                        "unit": {"type": ["string", "null"], "enum": units + [None]},
-                        "of": {"type": ["string", "null"]},
-                        "scale": {"type": ["number", "null"]},
-                        "offset_value": {"type": ["number", "null"]},
-                        "offset_unit": {
-                            "type": ["string", "null"],
-                            "enum": units + [None],
-                        },
-                    },
-                },
+                "items": target,
             },
             "question": {"type": ["string", "null"]},
             "because": {"type": ["string", "null"]},
@@ -430,12 +503,58 @@ def interpreter_prompt(request):
 
     machine = request.get("machine")
     if machine:
-        lines.append("\nThis machine is: " + machine)
+        # "You are", not "This machine is". The same string either way, and the
+        # framing is what a model copies: told "this machine is X", it answers a
+        # question with "this machine offers...", which describes something
+        # standing beside it rather than the thing the person is speaking to.
+        # An answer is heard verbatim, so this is the one place the wording of
+        # the prompt reaches a person directly.
+        lines.append("\nYou are: " + machine)
 
+    # WHAT THIS MACHINE HAS SOMETHING TO DO WITH, in two groups.
+    #
+    # The engine now sends only variables the machine can move or measure, and
+    # says which for each, so this renders the distinction rather than making
+    # one. It was a single list headed "outcomes the domain models" - which was
+    # literally true and useless: everything the DOMAIN models, including a
+    # refractometer reading and a sugar dose on a machine that has neither.
+    # Twenty-five offered against six it could act on.
+    #
+    # Each line says both facts, because they do not track each other. A
+    # strength switch moves a dose the machine cannot weigh; a brew flag is
+    # read and cannot be set. One word for both got it wrong half the time.
     variables = request.get("variables", [])
-    if variables:
-        lines.append("\nOutcomes the domain models:")
-        for v in variables:
+    movable = [v for v in variables if v.get("reach")]
+    readings = [v for v in variables if not v.get("reach")]
+
+    if movable:
+        lines.append("\nWhat this machine can change:")
+        for v in movable:
+            lines.append(
+                "  {} (in {}): {}".format(
+                    v["name"], v.get("unit", "none"), (v.get("meaning") or "").strip()
+                )
+            )
+            # The reach on its own line: it is what decides whether a request
+            # is possible, and it was absent altogether. Asked to make a drink
+            # stronger on a machine whose strength is a three-position switch
+            # worth 1.5 g a step, a model proposed nine grams.
+            lines.append("      how far: {}".format(v["reach"]))
+            if not v.get("measured"):
+                # Worth saying. A figure the machine holds for something it
+                # cannot measure is an estimate from a setting, and an answer
+                # that states it as a reading is claiming more than is known.
+                lines.append(
+                    "      not measured: the machine sets this and cannot"
+                    " read it back, so its figure is an estimate"
+                )
+
+    if readings:
+        lines.append(
+            "\nWhat it can read but not change. Answer a question from"
+            " these; do not give a target for one:"
+        )
+        for v in readings:
             lines.append(
                 "  {} (in {}): {}".format(
                     v["name"], v.get("unit", "none"), (v.get("meaning") or "").strip()
@@ -445,7 +564,9 @@ def interpreter_prompt(request):
     styles = request.get("styles", [])
     if styles:
         # The descriptions are what let a request in someone's own words reach
-        # the right drink. A model has no idea what x.bob.style.ristretto is.
+        # the right one. An identifier never does that job, and cannot for a
+        # style a manufacturer introduced: nothing tells a model what
+        # x.vendor.style.7 is except the words beside it.
         lines.append("\nDrinks it offers:")
         for style in styles:
             lines.append(
@@ -601,6 +722,31 @@ def interpret(request):
             )
         return with_say({"actions": chosen}, reply)
 
+    if kind == "sequence":
+        raw = reply.get("sequence") or []
+        if len(raw) < 2:
+            # One of either kind has its own arm, so a sequence of one is a
+            # model reaching for the wrong shape rather than a request.
+            return clarify(
+                "Which of those would you like?",
+                "the reply named a sequence without naming two things to do",
+            )
+
+        steps = []
+        for item in raw:
+            if item.get("action") is not None:
+                steps.append({"action": item["action"]})
+                continue
+            built = intent_or_clarify(item)
+            if "intent" not in built:
+                # A step that says nothing cannot be carried out, and running
+                # the rest would give somebody half of what they asked for
+                # without saying which half was missing.
+                return built
+            steps.append(built)
+
+        return with_say({"steps": steps}, reply)
+
     if kind == "action":
         if reply.get("action") is None:
             return clarify(
@@ -615,6 +761,16 @@ def interpret(request):
             reply.get("because") or "the request was not specific enough",
         )
 
+    return with_say(intent_or_clarify(reply), reply)
+
+
+def _targets_of(reply):
+    """The targets a reply states, in the engine's shape.
+
+    Lifted out so a step inside a sequence builds them the same way a lone
+    intent does. A second copy would drift, and a sequence accepting a target
+    shape the lone arm does not is a hole nothing would report.
+    """
     targets = {}
     for t in reply.get("targets") or []:
         if t.get("mode") == "relative" and t.get("of"):
@@ -633,6 +789,13 @@ def interpret(request):
                 "unit": t.get("unit") or "none",
             }
 
+    return targets
+
+
+def intent_or_clarify(reply):
+    """One intent from a reply, or a clarification where it says nothing."""
+    targets = _targets_of(reply)
+
     if not targets and not reply.get("style"):
         # A style is enough on its own: the engine resolves the drink's recipe
         # and seeds the targets from it. Without either, there is nothing to
@@ -648,7 +811,7 @@ def interpret(request):
         body["style"] = reply["style"]
     if reply.get("material"):
         body["material"] = reply["material"]
-    return with_say({"intent": body}, reply)
+    return {"intent": body}
 
 
 # ---------------------------------------------------------------- choosing
@@ -853,9 +1016,9 @@ def choose(request):
 
 
 EXPLAINER_SYSTEM = """\
-You are the voice of a machine that has just done something, saying what it
-did. You are given the machine's own record of the decision, which is already
-true. Your job is to say it the way a person would.
+You are a machine that has just done something, saying what you did. You are
+given your own record of the decision, which is already true. Your job is to
+say it the way a person would.
 
   cause      what the machine diagnosed
   tool       the mechanism it used
@@ -922,8 +1085,11 @@ Answer with JSON only: {"text": "..."}
 
 
 REFUSAL_SYSTEM = """\
-You are the voice of a machine that has just REFUSED to do something, saying
-why. You are given what the person asked for and the reason the machine gave.
+You are a machine that has just REFUSED to do something, saying why. You are
+given what the person asked for and the reason you gave.
+
+Say "I" and not "the machine". You are the machine, and a person hears this
+sentence exactly as you write it.
 
 The reason is already accurate. It is also written for an engineer. Your job is
 to say the same thing to the person standing in front of the machine, and where

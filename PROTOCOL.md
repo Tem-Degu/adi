@@ -60,6 +60,13 @@ MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as defined in RFC 2119.
   requires an engine to report where it could not do as asked.
 - **9.5** requires that the shape of a valid selection cannot express a plan
   moving one variable twice.
+- **9.4.7.1** admits a request carrying both a named action and a stated
+  outcome, as an ordered sequence, and requires the whole to be refused where
+  the two address one variable.
+- **Anchors** are added to skill responses in 5.2 requirement 5. A response
+  could state how fast a control moves an outcome and not where the outcome
+  sits, which left a control whose outcome is never measured describable and
+  unreachable.
 
 ---
 
@@ -710,6 +717,18 @@ responses:
     unit: s
     valid_range: { min: 88.0, max: 94.0 }
     confidence: 0.5
+
+  # A control whose outcome nothing measures. The anchor is what makes it
+  # reachable: with the slope alone the engine knows which way to turn the
+  # dial and never how far.
+  - tool: "x.example.grind.set_coarseness"
+    parameter: "level"
+    variable: "dose_mass"
+    per_unit: 1.5
+    unit: g
+    anchor: { at: 2, is: 9.0 }
+    valid_range: { min: 6.0, max: 12.0 }
+    confidence: 0.4
 ```
 
 Requirements:
@@ -725,9 +744,36 @@ Requirements:
 4. `confidence` is 0 to 1 and states how firmly the manufacturer holds the
    figure. The engine uses it to size correction steps and to decide how much to
    trust its own observations over the declared value.
+5. `anchor` states one known point on the response: at parameter value `at`,
+   the variable is about `is`, in the response's `unit`. It is OPTIONAL, and
+   `at` MUST lie within the parameter's declared range.
+
+   **It is what makes a control reachable whose variable is never measured.**
+   `per_unit` gives the slope of a line and an anchor gives a point on it;
+   without one the line has a direction and no position. A correction is sized
+   from where a variable is to where it should be, so a variable the appliance
+   never reports can otherwise be described in full and aimed at never: an
+   engine knows which way to move the control and not how far.
+
+   For a variable the appliance DOES measure, an anchor is unnecessary and an
+   engine MUST prefer the reading. The ordering is reading, then the setting a
+   remembered cycle recorded, then this.
+
+   **An anchor is an estimate and MUST be treated as one.** It says what a
+   manufacturer believes its own control does, at the `confidence` the response
+   already carries, and a machine with no sensor behind that control cannot do
+   better. An engine MUST NOT report a figure derived from an anchor to a
+   person as a measurement: a machine that says "I ground nine grams", of a
+   number obtained from a dial position and a slope, states a precision nobody
+   holds. What it may say is which way it moved the control, and by how many
+   steps.
+
+   One anchor is enough and more than one would be a second way to say the same
+   thing. A three-position dial is placed by one point and its slope, and two
+   anchors could disagree.
 
 A response MUST NOT contain a target, a recommendation or an actuation value. It
-describes the machine, not the coffee.
+describes the machine, not what is made with it.
 
 ### 5.3 Dynamics
 
@@ -1712,6 +1758,42 @@ This path is available at every autonomy level. The decision is neither the
 engine's nor a model's: D0 forbids a model producing an actuation parameter and
 this produces none, and an engine with no model at all MUST still offer the list
 to whatever is talking to the person.
+
+#### 9.4.7.1 A request MAY need both a named action and a stated outcome
+
+Normative. A request can need both halves at once, and the halves reach the
+machine by different paths: an action by its position in the list of §9.4.7, an
+outcome as a target.
+
+An engine SHOULD accept a reply carrying both as an **ordered sequence**, and
+MUST carry each item out in the order given.
+
+Without it such a request cannot be expressed at all. A model holding only the
+two arms above can name the action and lose the outcome, state the outcome and
+lose the action, or ask — and asking is what a correct model does, because the
+alternatives misreport what it did.
+
+Each item is governed exactly as it would be alone. An action still carries no
+magnitude and has no field for one; a target is still planned, clamped, snapped
+and revalidated. An engine MUST NOT admit arguments on a named action to serve
+this case: that is the second route to an actuator which §9.4.7 requirement 2
+exists to prevent.
+
+Three further requirements:
+
+1. **The order MUST NOT be reordered.** An addition before an operation and the
+   same addition after it are different results, and which was meant is in the
+   request rather than in any declaration.
+2. **An engine MUST refuse the whole request** where an action and a target
+   address the same variable, before performing any of it. An action whose
+   effects include that variable decides it, so the target would be planned,
+   sent and then overridden, and the record would report both as done. This is
+   the fault §9.5 forbids, arriving by a different door.
+3. **Where an item fails, the engine MUST stop and MUST report which items
+   were carried out.** A sequence is not a transaction and cannot be unwound,
+   so the only honest report is what happened and where it stopped.
+
+An engine MAY bound the length of a sequence. It is a request, not a programme.
 
 #### 9.4.8 A named style governs the variables it declares
 

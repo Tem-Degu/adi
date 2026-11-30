@@ -114,6 +114,22 @@ struct VariableLine<'a> {
     unit: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     meaning: Option<&'a str>,
+
+    /// How far this machine can move it. See `VariableInfo::reach`.
+    ///
+    /// This type is a SECOND definition of a variable's wire shape, beside
+    /// `VariableInfo`, and three faults in this SDK have been exactly that: a
+    /// field added to one of a pair and dropped on the wire by the other, with
+    /// nothing reporting the gap. A style's recipe bands went that way, and so
+    /// did a reply arm and a step bound. Adding to one of these means adding to
+    /// both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reach: Option<&'a str>,
+
+    /// Whether this machine measures it. Separate from `reach`, because the
+    /// two do not track each other: a strength switch moves a dose the machine
+    /// cannot weigh, and a brew flag is measured and unmovable.
+    measured: bool,
 }
 
 /// What the program is sent. A flattened `ModelContext`, so a program in any
@@ -446,6 +462,8 @@ impl Interpreter for ProcessInterpreter {
             .variables
             .iter()
             .map(|v| VariableLine {
+                reach: v.reach.as_deref(),
+                measured: v.measured,
                 name: &v.name,
                 unit: v.unit.as_deref(),
                 meaning: v.meaning.as_deref(),

@@ -36,6 +36,7 @@ fn targets(entries: &[(&str, f64, f64, Unit)]) -> ResolvedTargets {
         t.apply(
             name,
             Range {
+                aim: None,
                 min: *min,
                 max: *max,
                 resolution: None,

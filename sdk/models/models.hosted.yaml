@@ -39,20 +39,35 @@ seams:
     # thing a person said and everything the machine said back, including its
     # explanation of what it did.
     #
-    # Four by default. Enough for a sentence that points at the one before it
-    # ("another one", "the second one") to have something to point at, and
-    # short enough that the prompt stays small - four exchanges is perhaps
-    # sixty tokens.
+    # TEN. Four is the library's default and it was too few here.
+    #
+    # Four is enough for a sentence that points at the one before it - "another
+    # one", "the second one". It is not enough for a CLARIFICATION, and that is
+    # the case that matters: the machine asks a question, the person answers in
+    # two or three words, and the answer is meaningless without the question.
+    #
+    # Measured, not guessed. Asked to make a cappuccino less strong, the
+    # machine asked whether that meant less coffee or more milk. The exchange
+    # took six turns to get there, so by the time the person answered "less
+    # coffee" the question had dropped out of a four-exchange window - and two
+    # bare words, on a machine that sells a drink called Coffee, were read as
+    # an order for a smaller Coffee. The model had nothing to read them
+    # against.
+    #
+    # Worse, the failure compounds: the longer a misunderstanding runs, the
+    # more turns it takes, and the further the original question scrolls out of
+    # view. The case with the least context is the one that needs the most.
     #
     # Not the same number as `decisions` and should not be. A decision is
     # structured and cheap to read; an exchange is prose and costs several
-    # times as much per entry.
+    # times as much per entry. Ten exchanges is perhaps a hundred and fifty
+    # tokens, which is small beside the styles and variables already sent.
     #
     # 0 sends none, which is a legitimate setting rather than a mistake: a
     # kiosk where each person says one thing and walks away has no
-    # conversation to carry. The engine still holds them, so raising this
-    # later costs nothing.
-    conversation: 4
+    # conversation to carry. The engine still holds thirty-two either way, so
+    # changing this costs nothing but prompt size.
+    conversation: 10
 
     # The default is 1024 tokens, which is sized for a small local model and
     # throttles a hosted one to a fraction of what it can hold. It is not a

@@ -306,6 +306,23 @@ pub enum DecisionError {
 
     #[error("two goals both name '{0}'; a plan cannot pursue one variable twice")]
     DuplicateGoal(String),
+    // Says WHICH WAY, because the direction is the whole fault and the old
+    // wording left it out: "would move 'yield_mass' away from where it should
+    // go" is true of both too much and too little, and the thing to do about
+    // them is opposite.
+    //
+    // Stays general here. What a person should DO about it depends on the
+    // machine - on a coffee machine it means the cup already holds more than
+    // was asked for - and the CLI says that, because this crate has no idea
+    // what a cup is.
+    #[error(
+        "'{variable}' is already past what was asked for, and '{parameter}' can only move it further the same way"
+    )]
+    CannotMoveThatWay {
+        parameter: String,
+        tool: String,
+        variable: String,
+    },
     #[error("steps '{first}' and '{second}' both move '{variable}' in one iteration")]
     ConflictingSteps {
         first: String,
@@ -686,6 +703,57 @@ pub enum Understood {
     /// would be no more use than one index at a time. The wire form is
     /// `{"actions": [7, 0]}`.
     Actions(Vec<usize>),
+
+    /// Named actions and stated outcomes, in one request, carried out in the
+    /// order given. The wire form is `{"steps": [{"action": 4}, {"intent": …}]}`.
+    ///
+    /// WHY THIS EXISTS. Every other variant is one KIND of thing, and a person
+    /// asking for "a cortado with syrup" is asking for both. A cortado is a
+    /// named product the appliance makes to its own recipe; syrup is an amount,
+    /// and an amount can only arrive as a target on a declared outcome. So the
+    /// request could be expressed as a button and lose the syrup, or as a
+    /// target and lose the drink, or not at all - and a model with those three
+    /// options correctly chose to ask, every time, for the commonest upsell
+    /// there is.
+    ///
+    /// Nothing about the machine prevented it. The same two things done in two
+    /// consecutive turns both worked. What prevented it was that no reply could
+    /// say both.
+    ///
+    /// THE ORDER IS THE SEQUENCE, as in `Actions`, and it is the model's to
+    /// state rather than the engine's to assume: syrup under a drink mixes and
+    /// syrup over one sits on top, and which was meant is in the sentence, not
+    /// in the declaration.
+    ///
+    /// Each step is carried out on its own, through the envelope and with its
+    /// own record, exactly as it would be alone. No step gains any power from
+    /// being in a list: an intent here is validated as an intent, and an action
+    /// as an action.
+    //
+    // RENAMED ON THE WIRE. `rename_all` would make this `sequence`, and the
+    // schema the engine sends says `steps` - so a model answered exactly as
+    // instructed and the engine refused its own shape as unparseable. The
+    // schema is what a model obeys, so the schema wins and the variant bends.
+    #[serde(rename = "steps")]
+    Sequence(Vec<Step>),
+}
+
+/// One item of a [`Understood::Sequence`]: a named action, or an intent.
+///
+/// Deliberately not a tool plus arguments. An action is named by index and
+/// carries no figures, and a figure reaches the machine only as a target on a
+/// declared outcome - planned from the skill's response curve, clamped to the
+/// declared range, snapped to its resolution and revalidated by the appliance.
+/// Letting an action carry a number would put a second, unchecked path to the
+/// hardware beside the checked one, which is the one thing this protocol exists
+/// to prevent.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// An index into the actions the engine supplied.
+    Action(usize),
+    /// Outcomes stated as targets, planned exactly as a lone intent is.
+    Intent(Intent),
 }
 
 /// Work out what a person wants. **This is the model.**
@@ -991,12 +1059,25 @@ fn attempt(
 
     let mut out = Vec::with_capacity(resolved.len());
     for (step, chosen) in resolved {
-        let present = current.get(&chosen.parameter).copied().ok_or_else(|| {
-            DecisionError::NoPresentValue {
+        // THE EXACT KEY FIRST: this tool's parameter, not any parameter of
+        // that name. A parameter name is unique only within its tool, and a
+        // machine that declares `level` on both its strength and its
+        // temperature has two positions behind one word. Asked for the bare
+        // name, a planner sizing a temperature change was handed wherever the
+        // STRENGTH happened to be - in range, so sent without complaint.
+        //
+        // The bare name remains as a fallback, because a cycle may record a
+        // setting under a name that matches a parameter only loosely and the
+        // session resolves that separately. Exact first means the loose path
+        // is used where there is nothing better, rather than instead.
+        let present = current
+            .get(&format!("{}#{}", chosen.tool.0, chosen.parameter))
+            .or_else(|| current.get(&chosen.parameter))
+            .copied()
+            .ok_or_else(|| DecisionError::NoPresentValue {
                 parameter: chosen.parameter.clone(),
                 tool: chosen.tool.0.clone(),
-            }
-        })?;
+            })?;
 
         // The goal this step serves, found by the variable its candidate moves.
         // A step whose candidate answers no goal cannot be planned, because the
@@ -1014,6 +1095,37 @@ fn attempt(
             }
             None => planner.plan(goal, chosen, present)?,
         };
+
+        // DOES THIS ACTUALLY GO THE RIGHT WAY?
+        //
+        // `changes_something` above refuses a correction that moves nothing.
+        // This refuses one that moves the wrong way, which is worse: it is
+        // sent, accepted, recorded as a correction, and leaves the outcome
+        // further from where it should be than before.
+        //
+        // The arithmetic is the mechanism's own. A parameter moving by `delta`
+        // moves its variable by `delta * per_unit`, and `per_unit` is signed
+        // precisely so that direction cannot be misread. So the test is
+        // whether that product agrees in sign with what was asked for.
+        //
+        // Clamping is what makes this reachable rather than theoretical. A
+        // value is clamped into the declared range, and a range that lies
+        // entirely the wrong side of the present setting turns a correction
+        // into its opposite: asked to lower a position from 30, with a range
+        // that starts at 40, the engine sends 40 and the outcome moves the
+        // other way. Nothing before this noticed.
+        if let Some(desired) = goal.desired_delta {
+            let moved = correction.delta.value * chosen.per_unit;
+            if desired != 0.0 && moved != 0.0 && moved.is_sign_negative() != desired.is_sign_negative()
+            {
+                return Err(DecisionError::CannotMoveThatWay {
+                    parameter: chosen.parameter.clone(),
+                    tool: chosen.tool.0.clone(),
+                    variable: chosen.variable.0.clone(),
+                });
+            }
+        }
+
         out.push(correction);
     }
     Ok(out)
@@ -1099,6 +1211,7 @@ impl DecisionError {
         matches!(
             self,
             DecisionError::ConflictingSteps { .. }
+                | DecisionError::CannotMoveThatWay { .. }
                 | DecisionError::MalformedSelection(_)
                 | DecisionError::UndeclaredSelection(_)
                 | DecisionError::EmptyPlan
