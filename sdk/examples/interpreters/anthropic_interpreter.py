@@ -19,10 +19,10 @@ second adapter rots.
 WHAT IS NOT HERE. No transcriber and no speaker. Claude takes text and returns
 text; speech is a separate service and the point of this file is to keep
 testing the thinking while another provider's speech credits are unavailable.
-`models.claude.yaml` leaves both seams unserved, and the engine then refuses
+`models.anthropic.yaml` leaves both seams unserved, and the engine then refuses
 the operations they provide BY NAME rather than failing obscurely.
 
-    python examples/interpreters/claude.py [model]
+    python examples/interpreters/anthropic_interpreter.py [model]
 
 Credentials come from the environment, as `hosted.py`'s do: ANTHROPIC_API_KEY,
 or ANTHROPIC_AUTH_TOKEN, or a profile written by `ant auth login`. Nothing is
@@ -158,7 +158,7 @@ def _trim(schema):
     if relaxed and not _already_said:
         _already_said = True
         sys.stderr.write(
-            "claude.py: this provider's schema validator would not accept "
+            "anthropic_interpreter.py: this provider's schema validator would not accept "
             + "; ".join(sorted(relaxed))
             + ". The engine still refuses an answer that breaks either, so "
             + "this is a weaker shape and not a weaker rule." + "\n"
@@ -222,11 +222,11 @@ def call_claude(system, user, schema):
         # accept. Both are the operator's to fix and neither is a model being
         # wrong.
         sys.stderr.write(
-            "claude.py: {} {}\n".format(error.status_code, _why(error))
+            "anthropic_interpreter.py: {} {}\n".format(error.status_code, _why(error))
         )
         return None
     except anthropic.APIConnectionError as error:
-        sys.stderr.write("claude.py: could not reach the API: {}\n".format(error))
+        sys.stderr.write("anthropic_interpreter.py: could not reach the API: {}\n".format(error))
         return None
 
     # A refusal that the fallback chain did not rescue. Distinguished from a
@@ -235,7 +235,7 @@ def call_claude(system, user, schema):
     if response.stop_reason == "refusal":
         detail = getattr(response, "stop_details", None)
         sys.stderr.write(
-            "claude.py: the request was declined ({})\n".format(
+            "anthropic_interpreter.py: the request was declined ({})\n".format(
                 getattr(detail, "category", None) or "no category given"
             )
         )
@@ -245,14 +245,14 @@ def call_claude(system, user, schema):
     # reported as what it is rather than as a model that answered badly.
     if response.stop_reason == "max_tokens":
         sys.stderr.write(
-            "claude.py: the answer hit the {} token ceiling. Raise "
+            "anthropic_interpreter.py: the answer hit the {} token ceiling. Raise "
             "ANTHROPIC_MAX_TOKENS.\n".format(MAX_TOKENS)
         )
         return None
 
     text = next((b.text for b in response.content if b.type == "text"), None)
     if not text:
-        sys.stderr.write("claude.py: the reply carried no text block\n")
+        sys.stderr.write("anthropic_interpreter.py: the reply carried no text block\n")
         return None
 
     hosted._trace("REPLY", text)
@@ -260,7 +260,7 @@ def call_claude(system, user, schema):
     try:
         return json.loads(text)
     except ValueError as error:
-        sys.stderr.write("claude.py: the reply was not JSON: {}\n".format(error))
+        sys.stderr.write("anthropic_interpreter.py: the reply was not JSON: {}\n".format(error))
         return None
 
 

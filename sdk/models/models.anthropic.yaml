@@ -9,7 +9,8 @@
 # serves it, what to say about what it did. Those can be exercised in full
 # without speech, so running out of credit with one provider need not stop the
 # work. Swapping `--config` swaps the provider and nothing else: the prompts
-# are shared, because `claude.py` imports `hosted.py` and replaces one
+# are shared, because `anthropic_interpreter.py` imports `hosted.py` and
+# replaces one
 # function. A difference in behaviour is therefore a difference in the model.
 #
 # NO TRANSCRIBER AND NO SPEAKER, deliberately. Both are left unserved, which
@@ -32,7 +33,7 @@
 # variable set. .gitignore blocks .env and *.key, and this repository is
 # public.
 #
-# Two knobs, both environment variables read by claude.py:
+# Two knobs, both environment variables read by anthropic_interpreter.py:
 #
 #     ANTHROPIC_MODEL    which model answers. Default claude-opus-5-5
 #     ANTHROPIC_EFFORT   how hard it thinks. Default low, for latency: a
@@ -44,7 +45,7 @@ seams:
   interpreter:
     backend: process
     command: python
-    args: ["examples/interpreters/claude.py"]
+    args: ["examples/interpreters/anthropic_interpreter.py"]
 
     # Three by default, which is enough to resolve "half of last time" and not
     # enough to see a habit. Somebody who has ordered the same drink five times
@@ -117,7 +118,7 @@ seams:
   explainer:
     backend: process
     command: python
-    args: ["examples/interpreters/claude.py"]
+    args: ["examples/interpreters/anthropic_interpreter.py"]
 
   # No transcriber and no speaker.
   #

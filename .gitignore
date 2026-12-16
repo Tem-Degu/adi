@@ -74,6 +74,7 @@ sdk/machines/bob/
 sdk/c/generated/adip_generated_bob.c
 sdk/c/generated/adip_generated_bob.h
 BOB-DEPLOY.md
+BOB-MODULE.md
 
 # Model prompt and reply traces. ADI_TRACE names a FILE, so setting it to `1`
 # writes a trace to a file called `1`, which is how one got loose.
