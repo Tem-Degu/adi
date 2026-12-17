@@ -70,66 +70,23 @@ pub struct Surroundings {
     pub actions: Vec<adi_language::context::ActionLine>,
 }
 
-/// An action as the backend is told about it. Its index is its position.
-#[derive(Debug, Serialize)]
+
+
+
+
+/// An action, with the index the model answers with.
+///
+/// The only wire type left, and it exists for one field: `index` is the
+/// position in the list, which a model needs in order to name an action and
+/// which no `ActionLine` carries. `flatten` puts the action's own fields
+/// alongside it, so nothing is written out twice - the mistake this type used
+/// to make, and the reason a field added to `ActionLine` could go missing on
+/// the way to the model.
+#[derive(Debug, serde::Serialize)]
 struct ActionLineOut<'a> {
     index: usize,
-    name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
-}
-
-/// A style as the backend is told about it.
-#[derive(Debug, Serialize)]
-struct StyleLine<'a> {
-    name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
-
-    /// The recipe's own bands, as ("yield_mass", "90 to 130 g").
-    ///
-    /// This type is a SECOND definition of a style's wire shape, beside
-    /// `StyleInfo`, and adding the bands to that one left them here. They were
-    /// filled in by the engine, dropped on the wire, and nothing reported it -
-    /// the model carried on being shown a name and a sentence. A field added
-    /// to one and not the other is invisible from both ends, which is the same
-    /// way an extra reply arm once sat unreachable because the Python copy of
-    /// the schema had never heard of it.
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    targets: &'a [(String, String)],
-}
-
-/// A note as the backend is told about it.
-#[derive(Debug, Serialize)]
-struct NoteLineOut<'a> {
-    id: &'a str,
-    text: &'a str,
-}
-
-/// A variable as the backend is told about it.
-#[derive(Debug, Serialize)]
-struct VariableLine<'a> {
-    name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unit: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    meaning: Option<&'a str>,
-
-    /// How far this machine can move it. See `VariableInfo::reach`.
-    ///
-    /// This type is a SECOND definition of a variable's wire shape, beside
-    /// `VariableInfo`, and three faults in this SDK have been exactly that: a
-    /// field added to one of a pair and dropped on the wire by the other, with
-    /// nothing reporting the gap. A style's recipe bands went that way, and so
-    /// did a reply arm and a step bound. Adding to one of these means adding to
-    /// both.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reach: Option<&'a str>,
-
-    /// Whether this machine measures it. Separate from `reach`, because the
-    /// two do not track each other: a strength switch moves a dose the machine
-    /// cannot weigh, and a brew flag is measured and unmovable.
-    measured: bool,
+    #[serde(flatten)]
+    action: &'a adi_language::context::ActionLine,
 }
 
 /// What the program is sent. A flattened `ModelContext`, so a program in any
@@ -146,15 +103,15 @@ struct Request<'a> {
     /// The same contract as a schema, narrowed to what this machine declares,
     /// in the form a constrained decoder takes.
     schema: &'a serde_json::Value,
-    styles: &'a [StyleLine<'a>],
+    styles: &'a [StyleInfo],
     materials: &'a [String],
     /// Each with its unit and what it means, rather than a bare name. A model
     /// cannot map a request onto a variable it has only been shown the name of.
-    variables: &'a [VariableLine<'a>],
+    variables: &'a [VariableInfo],
     /// What the manufacturer wants the machine able to say. Supplied so the
     /// model can answer a question; it reaches no actuation value.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    notes: &'a [NoteLineOut<'a>],
+    notes: &'a [adi_language::context::NoteLine],
     /// What this machine is, where the engine was told.
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<&'a str>,
@@ -448,46 +405,16 @@ impl Interpreter for ProcessInterpreter {
             }
         }
 
-        let style_lines: Vec<StyleLine<'_>> = assembled
-            .styles
-            .iter()
-            .map(|s| StyleLine {
-                name: &s.name,
-                description: s.description.as_deref(),
-                targets: &s.targets,
-            })
-            .collect();
-
-        let variable_lines: Vec<VariableLine<'_>> = assembled
-            .variables
-            .iter()
-            .map(|v| VariableLine {
-                reach: v.reach.as_deref(),
-                measured: v.measured,
-                name: &v.name,
-                unit: v.unit.as_deref(),
-                meaning: v.meaning.as_deref(),
-            })
-            .collect();
-
+        // Styles, variables and notes go to the model as they are. They used to
+        // be copied into a second set of types first, field by field, and a
+        // field added to one side and forgotten on the other simply went
+        // missing - which happened three times, silently, between the engine
+        // and the model.
         let action_lines: Vec<ActionLineOut<'_>> = assembled
             .actions
             .iter()
             .enumerate()
-            .map(|(index, a)| ActionLineOut {
-                index,
-                name: &a.name,
-                description: a.description.as_deref(),
-            })
-            .collect();
-
-        let note_lines: Vec<NoteLineOut<'_>> = assembled
-            .notes
-            .iter()
-            .map(|n| NoteLineOut {
-                id: &n.id,
-                text: &n.text,
-            })
+            .map(|(index, action)| ActionLineOut { index, action })
             .collect();
 
         let schema_variables: Vec<crate::SchemaVariable<'_>> = assembled
@@ -514,10 +441,10 @@ impl Interpreter for ProcessInterpreter {
             instruction: crate::OUTPUT_INSTRUCTION,
             actions: &action_lines,
             schema: &schema,
-            styles: &style_lines,
+            styles: &assembled.styles,
             materials: &assembled.materials,
-            variables: &variable_lines,
-            notes: &note_lines,
+            variables: &assembled.variables,
+            notes: &assembled.notes,
             machine: assembled.device.as_deref(),
             measured: assembled
                 .measured
@@ -609,3 +536,92 @@ impl Interpreter for ProcessInterpreter {
 // The child is reaped by `ProcessBackend`'s own `Drop`, when the last seam
 // holding it releases it. This seam used to kill its own child, which is why
 // one program serving two seams needed that lifetime to move to the pipe.
+
+#[cfg(test)]
+mod wire_shape {
+    //! What the model is actually sent, field by field.
+    //!
+    //! These four used to be described twice: once in adi-language, as what the
+    //! model should know, and again here as what goes on the wire, with the
+    //! second copy built field by field from the first. Three faults in this
+    //! SDK were a field added to one and forgotten in the other - a style's
+    //! recipe bands, a reply arm and a step bound, each dropped silently
+    //! somewhere between the engine and the model.
+    //!
+    //! The copies are gone. These tests pin the JSON so that removing them
+    //! could not quietly change what a model receives.
+
+    use super::*;
+
+    fn json<T: serde::Serialize>(value: &T) -> String {
+        serde_json::to_string(value).expect("serialises")
+    }
+
+    #[test]
+    fn a_variable_carries_five_facts_and_omits_what_it_lacks() {
+        let full = VariableInfo {
+            name: "dose_mass".into(),
+            unit: Some("g".into()),
+            meaning: Some("how much coffee goes in".into()),
+            reach: Some("7.5 to 10.5 g, a 3 position setting".into()),
+            measured: false,
+        };
+        assert_eq!(
+            json(&full),
+            r#"{"name":"dose_mass","unit":"g","meaning":"how much coffee goes in","reach":"7.5 to 10.5 g, a 3 position setting","measured":false}"#
+        );
+
+        let bare = VariableInfo {
+            name: "x.bob.brewing".into(),
+            unit: None,
+            meaning: None,
+            reach: None,
+            measured: true,
+        };
+        assert_eq!(json(&bare), r#"{"name":"x.bob.brewing","measured":true}"#);
+    }
+
+    #[test]
+    fn a_style_omits_an_empty_recipe() {
+        let with_targets = StyleInfo {
+            name: "espresso".into(),
+            description: Some("a short strong drink".into()),
+            targets: vec![("yield_mass".into(), "36 g".into())],
+        };
+        assert_eq!(
+            json(&with_targets),
+            r#"{"name":"espresso","description":"a short strong drink","targets":[["yield_mass","36 g"]]}"#
+        );
+
+        let empty = StyleInfo {
+            name: "for_milk".into(),
+            description: None,
+            targets: vec![],
+        };
+        assert_eq!(json(&empty), r#"{"name":"for_milk"}"#);
+    }
+
+    #[test]
+    fn an_action_carries_the_index_the_model_answers_with() {
+        let action = adi_language::context::ActionLine {
+            name: "descale".into(),
+            description: Some("twenty minutes and a tablet".into()),
+        };
+        assert_eq!(
+            json(&ActionLineOut { index: 7, action: &action }),
+            r#"{"index":7,"name":"descale","description":"twenty minutes and a tablet"}"#
+        );
+    }
+
+    #[test]
+    fn a_note_is_an_id_and_its_text() {
+        let note = adi_language::context::NoteLine {
+            id: "temperature_is_inferred".into(),
+            text: "nothing on this machine reports a brew temperature".into(),
+        };
+        assert_eq!(
+            json(&note),
+            r#"{"id":"temperature_is_inferred","text":"nothing on this machine reports a brew temperature"}"#
+        );
+    }
+}

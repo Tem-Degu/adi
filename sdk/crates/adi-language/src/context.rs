@@ -133,10 +133,11 @@ pub struct ModelContext {
 }
 
 /// One action as the model is told about it. Its index is its position.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ActionLine {
     /// The word a person would say. The tool's declared name.
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
@@ -236,17 +237,18 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// A note as the model is told about it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct NoteLine {
     pub id: String,
     pub text: String,
 }
 
 /// A style as the model is told about it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct StyleInfo {
     pub name: String,
     /// Absent where the knowledge declares a style and says nothing about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
     /// What the recipe actually asks for, as "90 to 130 g".
@@ -263,6 +265,7 @@ pub struct StyleInfo {
     /// see that a lungo has a figure for what ends up in the cup and none for
     /// anything else - which is what sent it reaching for a hot water step
     /// that belongs to a different drink.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<(String, String)>,
 }
 
@@ -316,12 +319,14 @@ pub struct SettingLine {
     pub step: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct VariableInfo {
     pub name: String,
     /// Absent where the profile models a variable its knowledge does not
     /// declare.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub meaning: Option<String>,
 
     /// How far THIS machine can move it, as "7.5 to 10.5, a 3-position
@@ -344,6 +349,7 @@ pub struct VariableInfo {
     /// Which is the general shape: a machine looks least reliable exactly where
     /// its reach is smallest, because that is where people push hardest. Nobody
     /// asks for 290 ml of milk; everybody says "stronger".
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<String>,
 
     /// Whether this machine measures it, which is a SEPARATE question from

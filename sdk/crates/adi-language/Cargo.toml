@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde = { workspace = true }
 adi-protocol = { workspace = true }
 adi-core = { workspace = true }
 adi-decision = { workspace = true }

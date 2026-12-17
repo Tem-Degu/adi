@@ -691,10 +691,16 @@ mod tests {
         let with = with["oneOf"].as_array().expect("arms");
         let without = without["oneOf"].as_array().expect("arms");
 
-        // Two arms are added for a machine with namable actions: one index,
-        // and a sequence of them.
+        // THREE arms are added for a machine with namable actions: one index,
+        // a list of them, and a series that may mix an action with an intent.
+        //
+        // This said two until the whole suite was next run, which was long
+        // enough for the `steps` arm to be designed, written, shipped and found
+        // broken in a live session. A count in a test is a second copy of what
+        // the schema says, and a copy drifts; the arms are enumerated below
+        // from the parser's own type for that reason.
         assert_eq!(without.len(), 3);
-        assert_eq!(with.len(), 5);
+        assert_eq!(with.len(), 6);
         assert_eq!(
             &with[..3],
             &without[..],
@@ -1016,5 +1022,89 @@ mod tests {
         let lower = OUTPUT_INSTRUCTION.to_lowercase();
         assert!(lower.contains("asking is a correct answer"));
         assert!(lower.contains("do not guess"));
+    }
+}
+
+#[cfg(test)]
+mod the_schema_and_the_parser_agree {
+    //! What we tell the model it may say, against what we can actually read.
+    //!
+    //! These are two descriptions of one contract, written in two places: the
+    //! schema here, by hand, and `Understood` in adi-decision, whose serde
+    //! names decide what the parser accepts. They have drifted twice.
+    //!
+    //! Once the schema said `steps` while `rename_all = "snake_case"` made the
+    //! parser expect `sequence`, so the ENGINE REFUSED ITS OWN INSTRUCTIONS -
+    //! found in a live session, by a person asking for a cortado with syrup.
+    //! Once a backend's own copy of the schema omitted the answer arm, so a
+    //! machine running real weights met every question with a question.
+    //!
+    //! Generating one from the other needs a macro, because serde names are not
+    //! available at run time. Checking them against each other needs this, and
+    //! catches the same faults: every arm offered must parse, and every arm
+    //! that parses must be offered.
+
+    use super::*;
+
+    /// A minimal reply for each arm the schema offers, as a model would send it.
+    fn minimal(arm: &str) -> Option<String> {
+        Some(match arm {
+            "intent" => r#"{"intent":{"kind":"produce"}}"#.to_string(),
+            "clarify" => {
+                r#"{"clarify":{"question":"Which drink?","because":"two fit"}}"#.to_string()
+            }
+            "answer" => r#"{"answer":{"text":"It holds 400 ml."}}"#.to_string(),
+            "action" => r#"{"action":0}"#.to_string(),
+            "actions" => r#"{"actions":[0,1]}"#.to_string(),
+            "steps" => r#"{"steps":[{"action":0},{"intent":{"kind":"produce"}}]}"#.to_string(),
+            _ => return None,
+        })
+    }
+
+    fn arms_offered() -> Vec<String> {
+        narrowed_schema(&[], &[], &[], 2)["oneOf"]
+            .as_array()
+            .expect("the schema is a oneOf")
+            .iter()
+            .map(|arm| {
+                arm["required"][0]
+                    .as_str()
+                    .expect("each arm requires exactly one key")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_arm_the_model_is_offered_can_be_parsed() {
+        for arm in arms_offered() {
+            let Some(body) = minimal(&arm) else {
+                panic!(
+                    "the schema offers an arm this test has never heard of: {arm:?}.                      Add a minimal reply for it above - if one cannot be written,                      the model is being offered something nothing can read."
+                );
+            };
+            let parsed = crate::parse::reply(&body);
+            assert!(
+                parsed.is_ok(),
+                "the engine offers {arm:?} and then cannot read it: {:?}",
+                parsed.err()
+            );
+        }
+    }
+
+    /// The other direction, which is the fault the Qwen backend shipped with.
+    #[test]
+    fn every_arm_the_parser_accepts_is_offered_to_the_model() {
+        let offered = arms_offered();
+        for arm in ["intent", "clarify", "answer", "action", "actions", "steps"] {
+            assert!(
+                crate::parse::reply(&minimal(arm).expect("a body")).is_ok(),
+                "{arm:?} is listed here as parseable and is not"
+            );
+            assert!(
+                offered.iter().any(|o| o == arm),
+                "the parser accepts {arm:?} and the model is never told it may say it"
+            );
+        }
     }
 }
