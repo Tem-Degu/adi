@@ -159,6 +159,50 @@ fn ident(id: &str) -> String {
         .to_uppercase()
 }
 
+/// The tail of an enum member: a declared id with what the enum already says
+/// stripped off the front.
+///
+/// `x.bob.drink.cortado` in BOB's tool enum became
+/// `ADIP_TOOL_BOB_X_BOB_DRINK_CORTADO` - the device name, then the vendor
+/// prefix saying it again. Bob's firmware responded by ignoring the generated
+/// enum and hand-writing `TOOL_CORTADO` beside it, which is how an index comes
+/// to drift from the declaration that numbers it. A name nobody will type is a
+/// name nobody will use, and then the generated order protects nothing.
+///
+/// So: drop the two namespace segments, and drop a leading segment that only
+/// repeats which list this is. No judgement, because a judgement cannot be
+/// regenerated - a name that reads badly means the ID reads badly, and that is
+/// worth fixing in the declaration, where the model and the documents see it.
+fn member_tail(id: &str, implied: &str) -> String {
+    let mut rest = id;
+    if rest.starts_with("adi.") || rest.starts_with("x.") {
+        let mut parts = rest.splitn(3, '.');
+        parts.next();
+        parts.next();
+        rest = parts.next().unwrap_or(rest);
+    }
+    if !implied.is_empty() {
+        if let Some(stripped) = rest.strip_prefix(implied) {
+            rest = stripped;
+        }
+    }
+    ident(rest)
+}
+
+/// The tail for a precondition, which is a CONDITION and not an id.
+///
+/// `beans_present == true` went through `ident` as
+/// `BEANS_PRESENT____TRUE`: four underscores from `== `, and a `_TRUE` that
+/// carries nothing, since every one of these means "this must hold".
+fn condition_tail(condition: &str) -> String {
+    let squeezed = ident(condition)
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    squeezed.strip_suffix("_TRUE").unwrap_or(&squeezed).to_string()
+}
+
 pub struct Generated {
     pub header: String,
     pub source: String,
@@ -253,9 +297,22 @@ pub fn generate(declaration: &Declaration, basename: &str) -> Result<Generated, 
     writeln!(h, "/* Tool indices. Stable for a given declaration_id. */").unwrap();
     writeln!(h, "enum {{").unwrap();
     for (i, tool) in declaration.tools.iter().enumerate() {
-        writeln!(h, "    ADIP_TOOL_{}_{} = {},", ns, ident(&tool.id.0), i).unwrap();
+        writeln!(h, "    ADIP_TOOL_{}_{} = {},", ns, member_tail(&tool.id.0, "tool."), i).unwrap();
     }
     writeln!(h, "    ADIP_TOOL_{}__COUNT = {}", ns, declaration.tools.len()).unwrap();
+    writeln!(h, "}};").unwrap();
+    writeln!(h).unwrap();
+
+    // Signals were the one numbered list this did NOT emit, so a firmware had
+    // to keep its own and the two were checked only for length. Renumbering
+    // them by hand publishes one reading under another's name - a cup weight
+    // arriving as a temperature - and nothing downstream can tell.
+    writeln!(h, "/* Signal indices. Publish by these, never by a hand-written copy. */").unwrap();
+    writeln!(h, "enum {{").unwrap();
+    for (i, signal) in declaration.signals.iter().enumerate() {
+        writeln!(h, "    ADIP_SIG_{}_{} = {},", ns, member_tail(&signal.id.0, "signal."), i).unwrap();
+    }
+    writeln!(h, "    ADIP_SIG_{}__COUNT = {}", ns, declaration.signals.len()).unwrap();
     writeln!(h, "}};").unwrap();
     writeln!(h).unwrap();
 
@@ -263,9 +320,9 @@ pub fn generate(declaration: &Declaration, basename: &str) -> Result<Generated, 
         writeln!(h, "/* Precondition bit indices. */").unwrap();
         writeln!(h, "enum {{").unwrap();
         for (i, p) in preconditions.iter().enumerate() {
-            writeln!(h, "    ADIP_PRECOND_{}_{} = {},   /* {} */", ns, ident(p), i, p).unwrap();
+            writeln!(h, "    ADIP_PRE_{}_{} = {},   /* {} */", ns, condition_tail(p), i, p).unwrap();
         }
-        writeln!(h, "    ADIP_PRECOND_{}__COUNT = {}", ns, preconditions.len()).unwrap();
+        writeln!(h, "    ADIP_PRE_{}__COUNT = {}", ns, preconditions.len()).unwrap();
         writeln!(h, "}};").unwrap();
         writeln!(h).unwrap();
     }
@@ -274,9 +331,9 @@ pub fn generate(declaration: &Declaration, basename: &str) -> Result<Generated, 
         writeln!(h, "/* Interlock bit indices. */").unwrap();
         writeln!(h, "enum {{").unwrap();
         for (i, il) in env.interlocks.iter().enumerate() {
-            writeln!(h, "    ADIP_INTERLOCK_{}_{} = {},", ns, ident(&il.id), i).unwrap();
+            writeln!(h, "    ADIP_LOCK_{}_{} = {},", ns, member_tail(&il.id, "interlock."), i).unwrap();
         }
-        writeln!(h, "    ADIP_INTERLOCK_{}__COUNT = {}", ns, env.interlocks.len()).unwrap();
+        writeln!(h, "    ADIP_LOCK_{}__COUNT = {}", ns, env.interlocks.len()).unwrap();
         writeln!(h, "}};").unwrap();
         writeln!(h).unwrap();
     }
