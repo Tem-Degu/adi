@@ -612,6 +612,45 @@ fn transcript_threshold(seam: &SeamConfig) -> Result<f64, String> {
     }
 }
 
+/// Words fit for a person to hear.
+///
+/// `say` used to take a `&str`, so anything in scope could be spoken, and
+/// engine language reached customers four separate times this year - most
+/// plainly "model returned a malformed selection: the value proposed for
+/// 'amount' is 0 Ml", said aloud to somebody holding a cup. Each fix was one
+/// sentence at one site, which is why there was always another site.
+///
+/// There is no general constructor. Every caller has to name where the words
+/// came from, and the three names below are the only three answers there are.
+/// An engine string cannot become `Spoken` by accident; it has to be handed to
+/// `plainly`, which is the one place that knows how to put such a thing into
+/// English.
+pub struct Spoken(String);
+
+impl Spoken {
+    /// The explainer wrote it. Its whole job is speaking to a person.
+    fn from_explainer(text: String) -> Self {
+        Spoken(text)
+    }
+
+    /// A sentence written here, for a person, by hand.
+    fn written(text: impl Into<String>) -> Self {
+        Spoken(text.into())
+    }
+
+    /// An engine reason, turned into something a person can act on.
+    ///
+    /// The raw reason is still worth printing for whoever is at the terminal.
+    /// It is not worth saying.
+    fn plainly_put(reason: &str) -> Self {
+        Spoken(plainly(reason).to_string())
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Voice {
     /// Start whichever of the two the configuration names.
     ///
@@ -762,7 +801,8 @@ impl Voice {
         }
     }
 
-    fn say(&self, text: &str) {
+    fn say(&self, spoken: &Spoken) {
+        let text = spoken.as_str();
         // Recorded BEFORE the speaker is consulted. `say` returns early with
         // no speaker configured, which is every build until the voice work
         // lands - and Bob's own `speaker: backend: none` today. Recording
@@ -894,7 +934,11 @@ fn plainly(reason: &str) -> &str {
             "the appliance rejected the value itself, which means the engine sent something it should have caught. Worth reporting"
         }
         "Malformed" => "the appliance could not decode the message",
-        other => other,
+        // An engine word nobody has translated yet. It used to fall through as
+        // itself, which is the same leak by a quieter route: a reason this
+        // function has never heard of is exactly the kind that reads like a
+        // stack trace. The raw string is still printed beside this.
+        _ => "the machine would not do that, and did not say why in words I can pass on",
     }
 }
 
@@ -1275,7 +1319,7 @@ fn answer_now(
         Ok(Understood::Clarify { question, because }) => {
             println!("  asks         {question}");
             println!("  because      {because}");
-            voice.say(&question);
+            voice.say(&Spoken::from_explainer(question.clone()));
         }
 
         // A stop is the one moving thing that must not wait - it is the whole
@@ -2000,7 +2044,7 @@ fn request(
 fn acknowledge(say: Option<&str>, voice: &Voice) {
     if let Some(text) = say.map(str::trim).filter(|t| !t.is_empty()) {
         println!("  says         {text}");
-        voice.say(text);
+        voice.say(&Spoken::from_explainer(text.to_string()));
     }
 }
 
@@ -2036,7 +2080,7 @@ fn act_on(
         Understood::Clarify { question, because } => {
             println!("  asks         {question}");
             println!("  because      {because}");
-            voice.say(&question);
+            voice.say(&Spoken::from_explainer(question.clone()));
         }
         // Nothing is actuated. The person asked something and is told.
         Understood::Answer { text, drew_on } => {
@@ -2044,7 +2088,7 @@ fn act_on(
             if !drew_on.is_empty() {
                 println!("  from         {}", drew_on.join(", "));
             }
-            voice.say(&text);
+            voice.say(&Spoken::from_explainer(text.clone()));
         }
         // A declared tool the person named. ADI-P 8.2.
         //
@@ -2232,7 +2276,7 @@ fn say_what_happened(
     match explainer.explain(record) {
         Ok(text) => {
             println!("  explains     {text}");
-            voice.say(&text);
+            voice.say(&Spoken::from_explainer(text.clone()));
         }
         Err(e) => println!("  explainer    unavailable: {e}"),
     }
@@ -2251,12 +2295,24 @@ fn report_refusal(
     voice: &Voice,
 ) {
     let reason = error.to_string();
-    let text = explainer
-        .explain_refusal(asked, &reason)
-        .unwrap_or_else(|_| reason.clone());
 
-    println!("  could not    {text}");
-    voice.say(&text);
+    // The fallback used to be `reason` itself, which is how "model returned a
+    // malformed selection: the value proposed for 'amount' is 0 Ml" came to be
+    // said aloud to somebody holding a cup. When the explainer cannot be
+    // reached the words have to come from somewhere that knows English, and
+    // `plainly` is that somewhere.
+    let spoken = match explainer.explain_refusal(asked, &reason) {
+        Ok(text) => Spoken::from_explainer(text),
+        Err(_) => Spoken::plainly_put(&reason),
+    };
+
+    // The raw reason stays on the console. Whoever is at the terminal wants the
+    // status code; whoever is holding the cup does not.
+    println!("  could not    {}", spoken.as_str());
+    if spoken.as_str() != reason {
+        println!("  reason       {reason}");
+    }
+    voice.say(&spoken);
 }
 
 /// Carry out one named action, having asked first where that is warranted.
@@ -2419,7 +2475,10 @@ fn perform_named(
             hazard.join(" and ").replace('_', " ")
         );
         println!("  asks         {question}");
-        voice.say(&question);
+        // Written here, not by the explainer: the sentence is this file's and
+        // only the hazard words come from the declaration. `replace('_', " ")`
+        // is what keeps `hot_liquid` from being read out with an underscore.
+        voice.say(&Spoken::written(question.clone()));
 
         if !confirmed(keyboard) {
             println!("  left it      nothing was done");
@@ -2549,7 +2608,7 @@ fn perform_engine_action(
                 // forget something it never knew should say so, not error.
                 let said = "There is nothing I have learned yet, so there is nothing to forget.";
                 println!("  nothing      no learned preferences are stored");
-                voice.say(said);
+                voice.say(&Spoken::written(said));
                 return Ok(());
             };
 
@@ -2560,7 +2619,7 @@ fn perform_engine_action(
                 "I have forgotten what I had learned. I am back to the ",
                 "manufacturer's settings from your next drink."
             );
-            voice.say(said);
+            voice.say(&Spoken::written(said));
             Ok(())
         }
         // Unreachable while the list has one entry, and a wrong index here
@@ -2847,7 +2906,7 @@ fn remember(
                 "I have noted that {}. It will apply from your next drink, and you can tell me to forget it.",
                 learned.because.trim_end_matches('.')
             );
-            voice.say(&said);
+            voice.say(&Spoken::written(said.clone()));
         }
         Err(e) => eprintln!("  learning     could not be written: {e}"),
     }
@@ -3517,5 +3576,57 @@ mod voice_config {
         assert!(transcript_threshold(&seam(None, Some(-0.1))).is_err());
         assert!(transcript_threshold(&seam(None, Some(f64::NAN))).is_err());
         assert!(transcript_threshold(&seam(None, Some(f64::INFINITY))).is_err());
+    }
+
+
+}
+
+#[cfg(test)]
+mod words_for_people {
+    //! What a person is allowed to hear.
+    //!
+    //! `say` takes a `Spoken`, which has no general constructor, so every
+    //! caller names where its words came from. These two cover the one
+    //! constructor that takes engine text as input.
+
+    use super::plainly;
+
+    /// Engine language must not reach a person, whatever the reason says.
+    ///
+    /// Four times this year a sentence written for a log was spoken to
+    /// somebody holding a cup, most plainly "model returned a malformed
+    /// selection: the value proposed for 'amount' is 0 Ml". Each fix was one
+    /// site; this is the check that covers the ones nobody has thought of.
+    #[test]
+    fn an_unknown_reason_is_never_read_back_as_itself() {
+        for raw in [
+            "model returned a malformed selection: the value proposed for 'amount' is 0 Ml",
+            "SomethingNobodyHasTranslatedYet",
+            "backend exited with status 1",
+            "",
+        ] {
+            let said = plainly(raw);
+            assert_ne!(
+                said, raw,
+                "a reason this function does not recognise was handed straight to a person: {raw:?}"
+            );
+            assert!(
+                !said.contains('_') && !said.contains("::"),
+                "what came back still reads like engine output: {said:?}"
+            );
+        }
+    }
+
+    /// The reasons it does know are still answered in words somebody can act on.
+    #[test]
+    fn a_known_reason_says_what_to_do_about_it() {
+        for reason in ["Interlock", "Busy", "PreconditionFailed", "Fault"] {
+            let said = plainly(reason);
+            assert_ne!(said, reason);
+            assert!(
+                said.len() > 20,
+                "{reason} was answered with something too short to help: {said:?}"
+            );
+        }
     }
 }
