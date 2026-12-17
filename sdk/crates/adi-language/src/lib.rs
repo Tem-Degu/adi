@@ -174,7 +174,7 @@ impl Explainer for RecordExplainer {
         for (parameter, wanted) in &record.clamped_from {
             if let Some(sent) = record.arguments.get(parameter) {
                 text.push_str(&format!(
-                    " {parameter} could not go to {wanted}; it is limited to {} and was set there,                      so this correction is partial.",
+                    ". {parameter} could not go to {wanted}; it is limited to {} and was set there, so this correction is partial.",
                     sent.value
                 ));
             }
